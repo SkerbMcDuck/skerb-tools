@@ -1,0 +1,32 @@
+name: X4 Pro Tools build
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - uses: astral-sh/setup-uv@v7
+      - name: Set up PlatformIO
+        run: |
+          uv venv "$HOME/.platformio/penv"
+          uv pip install --python "$HOME/.platformio/penv/bin/python" 'pioarduino==6.1.19'
+          echo "$HOME/.platformio/penv/bin" >> "$GITHUB_PATH"
+      - name: Build Tools firmware
+        run: |
+          unzip -q x4pro-controller-build-source.zip
+          cd x4pro-controller
+          pio run -j2 -e x4pro
+          cp .pio/build/x4pro/firmware.bin ../tools.bin
+          sha256sum ../tools.bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: x4pro-tools
+          path: tools.bin
+          if-no-files-found: error
