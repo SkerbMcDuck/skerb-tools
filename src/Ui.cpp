@@ -182,9 +182,7 @@ int layout(const State& s, const Views& views, Button* out) {
       out[n++] = {SIDE, static_cast<int16_t>(y), static_cast<int16_t>(half), height, Action::LightToggle, 0};
       out[n++] = {static_cast<int16_t>(SIDE + half + gap), static_cast<int16_t>(y),
                   static_cast<int16_t>(half), height, Action::WarmToggle, 0};
-      out[n++] = {SIDE, static_cast<int16_t>(y + height + gap), static_cast<int16_t>(half), height, Action::NightToggle, 0};
-      out[n++] = {static_cast<int16_t>(SIDE + half + gap), static_cast<int16_t>(y + height + gap),
-                  static_cast<int16_t>(half), height, Action::Screen, 0};
+      out[n++] = {SIDE, static_cast<int16_t>(y + height + gap), static_cast<int16_t>(inner), height, Action::NightToggle, 0};
       break;
     }
     case Page::Layouts: {
@@ -279,7 +277,27 @@ int layout(const State& s, const Views& views, Button* out) {
   return n;
 }
 
+static void homeButtons(const State& s, Button* b) {
+  const Geo g = geo(s);
+  const int width = (g.w - 3 * SIDE) / 2;
+  const Action actions[] = {
+    s.page == Page::Layouts ? Action::HomeKeyboard : Action::HomeLayouts,
+    s.page == Page::Devices ? Action::OpenFiles : Action::HomeDevices,
+    s.page == Page::Files || s.page == Page::Devices ? Action::HomeKeyboard : Action::OpenFiles,
+    s.page == Page::Settings ? Action::HomeKeyboard : Action::HomeSettings
+  };
+  for (int i = 0; i < 4; ++i)
+    b[i] = {int16_t(SIDE + (i%2)*(width+SIDE)), int16_t(g.h-128+(i/2)*62), int16_t(width), 52, actions[i], 0};
+}
+
 Button hitTest(const State& s, const Views& v, int x, int y) {
+  if (s.homeMenu) {
+    Button actions[4];
+    homeButtons(s, actions);
+    for (const auto& a : actions)
+      if (x >= a.x && y >= a.y && x < a.x+a.w && y < a.y+a.h) return a;
+    return Button{0,0,0,0,Action::HomeClose,0};
+  }
   Button b[MAX_BUTTONS];
   const int n = layout(s, v, b);
   for (int i = n - 1; i >= 0; --i)
@@ -419,6 +437,9 @@ void drawPairing(GFXcanvas1& c, const State& s, const Geo& g) {
     const char* lines[] = {"On your computer, phone or tablet,", "open Bluetooth settings and choose"};
     for (int i = 0; i < 2; ++i) centered(c, &Inter18, lines[i], colX, y0 + 50 + i * 30);
     centered(c, &InterBold26, "X4 Pro Controller", colX, y0 + 125);
+    char attempts[42];
+    snprintf(attempts, sizeof(attempts), "Links this session: %u", unsigned(s.link.attempts));
+    centered(c, &Inter18, attempts, colX, y0 + 266);
     if (s.link.failed) {
       // Last attempt didn't finish: the usual fixes, in order.
       char error[60];
@@ -427,7 +448,7 @@ void drawPairing(GFXcanvas1& c, const State& s, const Geo& g) {
       centered(c, &Inter18, "1. On the PC, remove X4 Pro Controller", colX, y0 + 204);
       centered(c, &Inter18, "    from Bluetooth, then add it again.", colX, y0 + 230);
     } else {
-      centered(c, &Inter18, s.link.stage == 1 ? "Connected. Waiting for security." : "Waiting for a Bluetooth connection.", colX, y0 + 170);
+      centered(c, &Inter18, s.link.stage == 1 ? "Link open. Waiting for pairing." : "No connection request yet.", colX, y0 + 170);
     }
   }
   const int width = (g.w - 2 * SIDE - 8) / 2;
@@ -496,6 +517,8 @@ void drawKeyboard(GFXcanvas1& c, const State& s, const Rect& r) {
     } else if (k.kind == kb::Kind::Layer && k.label && strcmp(k.label, "Fn") == 0) {
       on = s.kbLayer == kb::FN;
     }
+    // High-contrast key feedback on a one-bit panel, no frontlight changes.
+    if (k.x == s.lastKeyX && k.y == s.lastKeyY && !on) on = true;
     pixelButton(c, k.x, k.y, k.w, k.h, on, 3);
     const uint16_t ink = on ? PAPER : INK;
     if (k.x == s.lastKeyX && k.y == s.lastKeyY && k.w > 12 && k.h > 12) {
@@ -532,7 +555,7 @@ const char* settingLabel(const State& s, Action a, char* buf, size_t n) {
     case Action::FileConfirm: return "Confirm delete";
     case Action::Disconnect: return "Disconnect";
     case Action::ManageDevices: return s.managingDevices ? "Done managing devices" : "Manage saved devices";
-    case Action::NightToggle: return s.nightMode ? "Night Mode: On" : "Night Mode: Off";
+    case Action::NightToggle: return s.nightMode ? "Dark mode: On" : "Dark mode: Off";
     case Action::BluetoothToggle: return s.bluetoothOff ? "Bluetooth: Off" : "Bluetooth: On";
     case Action::WifiToggle: return s.wifiOff ? "Wi-Fi: Off" : "Wi-Fi: On";
     case Action::GhostToggle: return s.bluetoothOff && s.wifiOff ? "Ghost Mode: On" : "Ghost Mode: Off";
@@ -542,13 +565,13 @@ const char* settingLabel(const State& s, Action a, char* buf, size_t n) {
     case Action::LayoutTrackpad: return "Trackpad";
     case Action::LayoutMacros: return "Shortcuts and macros";
     case Action::PairMode: return s.codePairing ? "Pairing: With code" : "Pairing: No code";
-    case Action::Screen: if (s.page == Page::Lights) return "Rotate 90"; snprintf(buf, n, "Screen: %s", screens[s.orient % 4]); return buf;
+    case Action::Screen: snprintf(buf, n, "Screen: %s", screens[s.orient % 4]); return buf;
     case Action::Speed: snprintf(buf, n, "Pointer speed: %s", speeds[s.speed % 3]); return buf;
     case Action::ScrollDir: return s.naturalScroll ? "Scrolling: Natural" : "Scrolling: Standard";
     case Action::TapClick: return s.tapToClick ? "Tap to click: On" : "Tap to click: Off";
     case Action::Computer: return s.mac ? "Keys for: Mac / iPhone" : "Keys for: Windows / other";
     case Action::Light: return "Frontlight controls";
-    case Action::WarmToggle: return s.warmth ? "Warm: On" : "Warm: Off";
+    case Action::WarmToggle: return s.warmth == 100 ? "Cool" : "Warm";
     case Action::LightToggle: return s.lightOn ? "Frontlight On" : "Frontlight Off";
     case Action::BrightnessDown:
     case Action::WarmthDown: return "-";
@@ -804,7 +827,7 @@ void drawWifi(GFXcanvas1& c, const State& s, const wifilab::View& wv, const Butt
 
 }  // namespace
 
-void render(GFXcanvas1& c, const State& s, const Views& views) {
+static void renderPage(GFXcanvas1& c, const State& s, const Views& views) {
   const lab::View& lv = views.bt;
   c.fillScreen(PAPER);
   c.setTextWrap(false);
@@ -895,4 +918,21 @@ void render(GFXcanvas1& c, const State& s, const Views& views) {
   }
 }
 
+void render(GFXcanvas1& c, const State& s, const Views& views) {
+  renderPage(c, s, views);
+  if (!s.homeMenu || s.page == Page::Asleep) return;
+  const Geo g = geo(s);
+  c.fillRect(0, g.h-140, g.w, 140, PAPER);
+  c.fillRect(0, g.h-140, g.w, 3, INK);
+  Button actions[4];
+  homeButtons(s, actions);
+  for (const auto& a : actions) {
+    const char* label = a.action == Action::HomeKeyboard ? "Keyboard" :
+                        a.action == Action::HomeLayouts ? "Layouts" :
+                        a.action == Action::HomeDevices ? "Devices" :
+                        a.action == Action::OpenFiles ? "SD files" : "Settings";
+    pixelButton(c, a, false);
+    centered(c, &InterBold20, label, a.x+a.w/2, a.y+a.h/2);
+  }
+}
 }  // namespace ui

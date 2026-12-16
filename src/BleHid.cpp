@@ -132,6 +132,7 @@ class ServerCb : public NimBLEServerCallbacks {
     Serial.printf("[ble] connect %s (bonds=%d, pairing=%d)\n", info.getAddress().toString().c_str(), bondsAtConnect,
                   st.pairing);
     portENTER_CRITICAL(&lock);
+    ++st.attempts;
     st.stage = 1;
     st.reason = 0;
     st.failed = false;
@@ -270,6 +271,7 @@ void startPairing(uint32_t durationMs) {
   selectedHost[0] = 0;
   st.switching = false;
   st.failed = false;
+  st.attempts = 0;
   st.stage = 0;
   st.reason = 0;
   st.pairing = true;

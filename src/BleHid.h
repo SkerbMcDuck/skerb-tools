@@ -37,6 +37,7 @@ enum Media : uint16_t {
 constexpr uint8_t BTN_LEFT = 0x01, BTN_RIGHT = 0x02, BTN_MIDDLE = 0x04, BTN_BACK = 0x08, BTN_FORWARD = 0x10;
 
 struct Status {
+  uint32_t attempts = 0;
   uint8_t stage = 0;
   int reason = 0;
   bool connected = false;

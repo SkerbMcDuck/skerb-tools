@@ -20,7 +20,7 @@ enum Orient : uint8_t { PORTRAIT = 0, LANDSCAPE = 1, LANDSCAPE_FLIPPED = 2, INVE
 enum class Action : uint8_t {
   None,
   OpenFiles, FileRow, FileUp, FilePrev, FileNext, FileDelete, FileConfirm, FileRefresh,
-  CloseDropdown,
+  CloseDropdown, HomeClose, HomeSettings, HomeDevices, HomeKeyboard, HomeLayouts,
   Header,  // tap on the header bar: Settings (or back, from Settings / Lab)
   Pair, CancelPair, Disconnect, PairMode, Screen, Speed, ScrollDir, TapClick, Computer, Light, OpenTools, Forget, Reader, PowerOff,
   OpenLayouts, LayoutCombo, LayoutKeyboard, LayoutTrackpad, LayoutMacros, OpenDevices, SelectDevice, ManageDevices, ForgetDevice,
@@ -33,6 +33,7 @@ enum class Action : uint8_t {
 
 struct State {
   Page page = Page::Combo;
+  bool homeMenu = false;
   Dropdown dropdown = Dropdown::None;
   ble::Status link;
   int battery = -1;  // percent, -1 = unknown

@@ -274,6 +274,7 @@ void goPage(ui::Page p) {
   placeKeyboard(p);
   editUi([&](ui::State& s) {
     s.page = p;
+    s.homeMenu = false;
     s.dropdown = ui::Dropdown::None;
     s.confirming = ui::Action::None;
   });
@@ -565,6 +566,11 @@ void runAction(const ui::Button& b) {
   if (s.confirming != Action::None) editUi([](ui::State& st) { st.confirming = Action::None; });
 
   switch (a) {
+    case Action::HomeClose: editUi([](ui::State& st) { st.homeMenu = false; }); break;
+    case Action::HomeSettings: goPage(ui::Page::Settings); break;
+    case Action::HomeKeyboard: goPage(ui::Page::Combo); break;
+    case Action::HomeLayouts: goPage(ui::Page::Layouts); break;
+    case Action::HomeDevices: goPage(ui::Page::Devices); break;
     case Action::Header:
       if (s.dropdown != ui::Dropdown::None) {
         editUi([](ui::State& st) { st.dropdown = ui::Dropdown::None; });
@@ -679,9 +685,7 @@ void runAction(const ui::Button& b) {
     case Action::Computer: settings.mac = !settings.mac; changed(); break;
     case Action::Light: goPage(ui::Page::Lights); break;
     case Action::WarmToggle: {
-      static uint8_t lastWarm = 50;
-      if (settings.warmth) { lastWarm = settings.warmth; settings.warmth = 0; }
-      else settings.warmth = lastWarm;
+      settings.warmth = settings.warmth == 100 ? 0 : 100;
       changed();
       applyLight(ui::Page::Lights);
       break;
@@ -834,7 +838,7 @@ void handleTouch(uint32_t now, const ui::State& s) {
       heldLight = ui::hitTest(s, ui::Views{v, wv}, downX, downY);
       holdStart = lightRepeat = now;
     }
-    owner = (isInputPage(s.page) && !pairing && s.dropdown == ui::Dropdown::None && downY >= g.headerH) ? Owner::Body : Owner::Buttons;
+    owner = (!s.homeMenu && isInputPage(s.page) && !pairing && s.dropdown == ui::Dropdown::None && downY >= g.headerH) ? Owner::Body : Owner::Buttons;
   }
 
   if (owner == Owner::Body) {
@@ -864,12 +868,12 @@ void handleTouch(uint32_t now, const ui::State& s) {
     if (count) {
       lastX = xs[0];
       lastY = ys[0];
-      if (s.page == ui::Page::Lights && now - lightRepeat >= 65 &&
-          (lightSlider(heldLight.action) || (lightStepButton(heldLight.action) && now - holdStart >= 220 &&
+      if (!s.homeMenu && s.page == ui::Page::Lights && now - lightRepeat >= (lightSlider(heldLight.action) ? 65U : now - holdStart >= 2000 ? 100U : now - holdStart >= 1000 ? 120U : 150U) &&
+          (lightSlider(heldLight.action) || (lightStepButton(heldLight.action) && now - holdStart >= 400 &&
            lastX >= heldLight.x && lastX < heldLight.x + heldLight.w &&
            lastY >= heldLight.y && lastY < heldLight.y + heldLight.h))) {
         const uint32_t heldFor = now - holdStart;
-        editLight(heldLight, lastX, heldFor >= 950 ? 9 : heldFor >= 520 ? 5 : 2);
+        editLight(heldLight, lastX, heldFor >= 2000 ? 5 : heldFor >= 1000 ? 3 : 2);
         lightAdjusted = true;
         lightRepeat = now;
       }
@@ -885,7 +889,7 @@ void handleTouch(uint32_t now, const ui::State& s) {
         goPage(ui::Page::Lights);
         return;
       }
-      if (s.page == ui::Page::Lights && dy < -48 && abs(dx) < -dy) {
+      if (!s.homeMenu && s.page == ui::Page::Lights && dy < -48 && abs(dx) < -dy) {
         goPage(beforeLights);
         return;
       }
@@ -953,7 +957,15 @@ void handleButtons(uint32_t now, const ui::State& s) {
     homeDragging = false;
   }
   if (input.wasHomeKeyTapped() && !homeDragging) {
-    goPage(s.page == ui::Page::Settings ? lastMode : ui::Page::Settings);
+    if (s.page == ui::Page::Pairing) {
+      ble::stopPairing();
+      goPage(lastMode);
+    }
+    editUi([](ui::State& st) {
+      st.dropdown = ui::Dropdown::None;
+      st.confirming = ui::Action::None;
+      st.homeMenu = !st.homeMenu;
+    });
   }
 
   // Power: hold to sleep. A short press does nothing, so a bump can't
@@ -1072,13 +1084,13 @@ void refreshKeyOutline(const uint32_t now, const ui::Page page) {
     keyAt = now;
     pending = true;
   }
-  if ((page != ui::Page::Keyboard && page != ui::Page::Combo) || now - keyAt >= 750) {
+  if ((page != ui::Page::Keyboard && page != ui::Page::Combo) || now - keyAt >= 480) {
     pending = false;
     if (drawn) {
       editUi([](ui::State& s) { s.lastKeyX = s.lastKeyY = -1; });
       drawn = false;
     }
-  } else if (pending && now - drawnAt >= 220) {
+  } else if (pending && now - drawnAt >= 155) {
     const auto& cap = keyboard.lastPressed();
     editUi([&](ui::State& s) { s.lastKeyX = cap.x; s.lastKeyY = cap.y; });
     drawnAt = now;
