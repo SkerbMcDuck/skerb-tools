@@ -17,12 +17,15 @@
 #include <XteinkDetect.h>
  #include <algorithm>
 #include <esp_ota_ops.h>
+#include <new>
 #include <esp_sleep.h>
 
 #include "BleHid.h"
 #include "Keyboard.h"
 #include "Lab.h"
+#include "MacroScript.h"
 #include "Macros.h"
+#include "SleepArt.h"
 #include "WifiLab.h"
 #include "Trackpad.h"
 #include "Ui.h"
@@ -63,6 +66,10 @@ wifilab::View wifiView;
 uint8_t rotationFor(uint8_t orient) { return orient == ui::INVERTED ? 1 : orient == ui::LANDSCAPE ? 0 : orient == ui::LANDSCAPE_FLIPPED ? 2 : 3; }
 
 ui::FileView fileView, drawnFiles;
+ui::MacroView macroView, drawnMacros;  // macro tile labels + editor text, see publishDraft()
+GFXcanvas1* sleepCanvas = nullptr;  // Tools sleep picture, made just before sleeping
+void drawSleepPicture();
+void keepToolsAsBootApp();
 void uiTask(void*) {
   uint32_t drawnGen = 0;
   ui::Page drawnPage = ui::Page::Asleep;
@@ -73,16 +80,23 @@ void uiTask(void*) {
     const ui::State s = uiState;
     const uint32_t gen = uiStateGen;
     if (s.page == ui::Page::Files && gen != drawnGen) drawnFiles = fileView;
+    if ((s.page == ui::Page::Macros || s.page == ui::Page::MacroEditor) && gen != drawnGen) drawnMacros = macroView;
     xSemaphoreGive(uiLock);
     if (gen == drawnGen) continue;
 
     uiIdle = false;
     lab::snapshot(labView);
     wifilab::snapshot(wifiView);
-    canvas->setRotation(rotationFor(s.orient));
-    ui::render(*canvas, s, ui::Views{labView, wifiView, &drawnFiles});
-    display.setInverted(s.nightMode);
-    display.setFramebuffer(canvas->getBuffer());
+    if (s.page == ui::Page::Asleep && sleepCanvas) {
+      // A picture from /sleep-tools, shown as is (never inverted by dark mode).
+      display.setInverted(false);
+      display.setFramebuffer(sleepCanvas->getBuffer());
+    } else {
+      canvas->setRotation(rotationFor(s.orient));
+      ui::render(*canvas, s, ui::Views{labView, wifiView, &drawnFiles, &drawnMacros});
+      display.setInverted(s.nightMode);
+      display.setFramebuffer(canvas->getBuffer());
+    }
     // Page changes get a cleaner refresh; small status updates use the fast
     // one, with a periodic cleaner pass to clear e-ink ghosting.
     static uint8_t drawnOrient = 0xFF;
@@ -127,7 +141,8 @@ ui::State readUi() {
 // ------------------------------------------------------------ settings --
 struct Settings {
   uint8_t orient = ui::PORTRAIT;
-  uint8_t speed = 1;
+  uint8_t speed = 2;  // index into ui::kDpiSteps (400 DPI)
+  bool acceleration = true;
   bool naturalScroll = true;
   bool tapToClick = true;
   bool mac = false;
@@ -137,12 +152,15 @@ struct Settings {
   bool bluetoothOff = false, wifiOff = false, nightMode = false;
 } settings;
 
-const float kSpeeds[] = {0.6f, 1.0f, 1.6f};
 
 void loadSettings() {
   prefs.begin("x4ctl", false);
-  settings.orient = prefs.getUChar("orient", 0) % 4;
-  settings.speed = prefs.getUChar("speed", 1) % 3;
+  // Rotate is gone: an old sideways choice broke Home, so Tools always starts in portrait.
+  settings.orient = ui::PORTRAIT;
+  // Old Slow / Normal / Fast map to 300 / 400 / 600 DPI.
+  const uint8_t oldSpeed = prefs.getUChar("speed", 1) % 3;
+  settings.speed = prefs.getUChar("dpi", oldSpeed == 0 ? 1 : oldSpeed == 1 ? 2 : 3) % ui::kDpiCount;
+  settings.acceleration = prefs.getBool("accel", true);
   settings.naturalScroll = prefs.getBool("natural", true);
   settings.tapToClick = prefs.getBool("tapclick", true);
   settings.mac = prefs.getBool("mac", false);
@@ -158,7 +176,8 @@ void loadSettings() {
 
 void saveSettings() {
   prefs.putUChar("orient", settings.orient);
-  prefs.putUChar("speed", settings.speed);
+  prefs.putUChar("dpi", settings.speed);
+  prefs.putBool("accel", settings.acceleration);
   prefs.putBool("natural", settings.naturalScroll);
   prefs.putBool("tapclick", settings.tapToClick);
   prefs.putBool("mac", settings.mac);
@@ -208,10 +227,100 @@ struct BleSink : TrackpadSink {
 } bleSink;
 Trackpad trackpad(bleSink);
 
+// ------------------------------------------------------------- macros --
+script::Script draft;    // the macro being recorded in the editor
+script::Script running;  // the macro being played
+bool recording = false;  // editor open: keys go into `draft`, not to the computer
+void publishDraft();
+
 struct KeySink : kb::KeySink {
-  void key(uint8_t usage, uint8_t mods) override { ble::keyTap(usage, mods); }
-  void media(uint16_t usage) override { ble::mediaTap(usage); }
+  void key(uint8_t usage, uint8_t mods) override {
+    if (recording) {
+      draft.addKey(usage, mods);
+      publishDraft();
+    } else {
+      ble::keyTap(usage, mods);
+    }
+  }
+  void media(uint16_t usage) override {
+    if (recording) {
+      draft.addMedia(usage);
+      publishDraft();
+    } else {
+      ble::mediaTap(usage);
+    }
+  }
 } keySink;
+
+void publishDraft() {
+  static char text[sizeof(ui::MacroView::draft)];
+  script::format(draft, text, sizeof(text));
+  editUi([](ui::State&) {
+    memcpy(macroView.draft, text, sizeof(text));
+    macroView.steps = draft.count;
+  });
+}
+
+// Tile labels: the script's NAME (or a short summary), else the old single-key assignment, else the default.
+void loadMacroLabels() {
+  ui::MacroView next = macroView;
+  const ui::State s = readUi();
+  for (int page = 0; page < macros::PAGES; ++page) {
+    for (int slot = 0; slot < macros::PER_PAGE; ++slot) {
+      char* label = next.labels[page][slot];
+      label[0] = 0;
+      if (script::load(page, slot, running)) {
+        script::summary(running, label, sizeof(next.labels[0][0]));
+      } else if (const uint16_t assigned = s.assignments[page][slot]) {
+        macros::describe(assigned, label, sizeof(next.labels[0][0]));
+      }
+    }
+  }
+  running.clear();
+  editUi([&](ui::State&) { memcpy(macroView.labels, next.labels, sizeof(next.labels)); });
+}
+
+// Macro player: one step at a time from loop(), so the trackpad keeps working while it plays.
+int runStep = -1;
+uint16_t runChar = 0;
+uint32_t runAt = 0;
+
+void startMacro() {
+  runStep = running.count ? 0 : -1;
+  runChar = 0;
+  runAt = millis();
+}
+
+void playMacro(uint32_t now) {
+  if (runStep < 0 || static_cast<int32_t>(now - runAt) < 0) return;
+  if (runStep >= running.count || !ble::connected()) {
+    runStep = -1;
+    return;
+  }
+  const script::Step& st = running.steps[runStep];
+  uint32_t pause = 20;  // between steps, so hosts never drop a key
+  switch (st.op) {
+    case script::Op::Key: ble::keyTap(static_cast<uint8_t>(st.code), st.mods); break;
+    case script::Op::Text: {
+      uint8_t usage = 0, mods = 0;
+      if (runChar < st.textLen && kb::asciiToHid(running.text[st.textAt + runChar], usage, mods))
+        ble::keyTap(usage, mods);
+      if (++runChar < st.textLen) {
+        runAt = now + 12;
+        return;
+      }
+      runChar = 0;
+      break;
+    }
+    case script::Op::Wait: pause = static_cast<uint32_t>(st.a); break;
+    case script::Op::Media: ble::mediaTap(st.code); break;
+    case script::Op::Click: ble::mouseClick(static_cast<uint8_t>(st.code)); break;
+    case script::Op::Move: ble::mouseMove(st.a, st.b); break;
+    case script::Op::Scroll: ble::mouseScroll(st.a, 0); break;
+  }
+  ++runStep;
+  runAt = now + pause;
+}
 kb::Keyboard keyboard(keySink);
 
 // ---------------------------------------------------------------- input --
@@ -271,6 +380,8 @@ void goPage(ui::Page p) {
   homeDragging = false;
   applyHeld();
   if (isModePage(p)) lastMode = p;
+  recording = p == ui::Page::MacroEditor;
+  if (p == ui::Page::Macros) loadMacroLabels();
   placeKeyboard(p);
   editUi([&](ui::State& s) {
     s.page = p;
@@ -282,13 +393,15 @@ void goPage(ui::Page p) {
 }
 
 void syncSettingsToUi() {
-  trackpad.config.speed = kSpeeds[settings.speed];
+  trackpad.config.speed = ui::kDpiSteps[settings.speed] / ui::kScreenPpi;
+  trackpad.config.acceleration = settings.acceleration;
   trackpad.config.naturalScroll = settings.naturalScroll;
   trackpad.config.tapToClick = settings.tapToClick;
   keyboard.setMac(settings.mac);
   editUi([](ui::State& s) {
     s.orient = settings.orient;
     s.speed = settings.speed;
+    s.acceleration = settings.acceleration;
     s.naturalScroll = settings.naturalScroll;
     s.tapToClick = settings.tapToClick;
     s.mac = settings.mac;
@@ -306,6 +419,8 @@ void syncSettingsToUi() {
   trackpad.reset();
   physicalHeld = gestureHeld = 0;
   applyHeld();
+  keepToolsAsBootApp();
+  drawSleepPicture();
   if (SdMan.ready()) SdMan.shutdown();
   applyLight(ui::Page::Asleep);
   // Draw the "Asleep" screen (it stays visible: e-ink holds it unpowered).
@@ -332,12 +447,38 @@ void syncSettingsToUi() {
   for (;;) {}
 }
 
+// Pick and draw the sleep picture (before the SD card is shut down). Falls back to the "Asleep" page.
+void drawSleepPicture() {
+  if (sleepCanvas) return;
+  auto* picture = new (std::nothrow) GFXcanvas1(EInkDisplay::DISPLAY_WIDTH, EInkDisplay::DISPLAY_HEIGHT);
+  if (!picture || !picture->getBuffer()) {
+    delete picture;
+    return;
+  }
+  picture->setRotation(rotationFor(ui::PORTRAIT));
+  if (sleepart::drawRandom(*picture)) {
+    sleepCanvas = picture;
+  } else {
+    delete picture;
+  }
+}
+
+// Make sure a wake from sleep (or any reset) comes back into Tools, never the Reader.
+void keepToolsAsBootApp() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  const esp_partition_t* boot = esp_ota_get_boot_partition();
+  if (running && boot != running && esp_ota_set_boot_partition(running) != ESP_OK)
+    Serial.println("[x4c] could not keep Tools as the boot app");
+}
+
 void openReader() {
   const esp_partition_t* reader = readerPartition();
   if (!reader) return;
   if (SdMan.ready() && !SdMan.shutdown()) return;
   if (esp_ota_set_boot_partition(reader) != ESP_OK) return;
-  waitDrawn(editUi([](ui::State& s) { s.page = ui::Page::Asleep; }));
+  // Switch fast: no goodbye screen. Only wait for a refresh already in progress to finish.
+  for (int i = 0; i < 150 && !uiIdle; ++i) delay(10);
+  vTaskSuspend(uiTaskHandle);
   esp_restart();
 }
 
@@ -594,6 +735,10 @@ void runAction(const ui::Button& b) {
       if (s.link.pairing) {
         ble::stopPairing();
       } else {
+        // Scanning (Bluetooth or Wi-Fi Lab) shares the radio and can make a PC's connection attempt miss.
+        lab::stopScan();
+        lab::disconnect();
+        wifilab::stop();
         ble::startPairing();
         goPage(ui::Page::Pairing);
       }
@@ -672,20 +817,20 @@ void runAction(const ui::Button& b) {
       if (s.page == ui::Page::Pairing) ble::startPairing();
       changed();
       break;
-    case Action::Screen:
-      settings.orient = settings.orient == ui::PORTRAIT ? ui::LANDSCAPE :
-                        settings.orient == ui::LANDSCAPE ? ui::INVERTED :
-                        settings.orient == ui::INVERTED ? ui::LANDSCAPE_FLIPPED : ui::PORTRAIT;
+    case Action::Speed: {
+      // Tap the left half for slower, the right half for faster.
+      const int step = downX < b.x + b.w / 2 ? -1 : 1;
+      settings.speed = static_cast<uint8_t>(std::clamp(settings.speed + step, 0, ui::kDpiCount - 1));
       changed();
-      placeKeyboard(lastMode);
       break;
-    case Action::Speed: settings.speed = (settings.speed + 1) % 3; changed(); break;
+    }
+    case Action::Accel: settings.acceleration = !settings.acceleration; changed(); break;
     case Action::ScrollDir: settings.naturalScroll = !settings.naturalScroll; changed(); break;
     case Action::TapClick: settings.tapToClick = !settings.tapToClick; changed(); break;
     case Action::Computer: settings.mac = !settings.mac; changed(); break;
     case Action::Light: goPage(ui::Page::Lights); break;
     case Action::WarmToggle: {
-      settings.warmth = settings.warmth == 100 ? 0 : 100;
+      settings.warmth = settings.warmth >= 50 ? 0 : 100;
       changed();
       applyLight(ui::Page::Lights);
       break;
@@ -723,35 +868,36 @@ void runAction(const ui::Button& b) {
       const uint16_t assigned = s.assignments[s.macroTab][b.index];
       const auto chord = assigned ? macros::unpack(assigned) : settings.mac ? defaults.mac : defaults.win;
       if (s.editingMacros) {
-        editUi([&](ui::State& st) {
-          st.macroSlot = b.index;
-          st.draftChord = macros::pack(chord);
-        });
+        // Start from the saved script, or from the tile's current shortcut.
+        if (!script::load(s.macroTab, b.index, draft)) {
+          draft.clear();
+          draft.name[0] = 0;
+          draft.addChord(chord.usage, chord.mods);
+        }
+        editUi([&](ui::State& st) { st.macroSlot = b.index; });
+        publishDraft();
         goPage(ui::Page::MacroEditor);
+      } else if (script::load(s.macroTab, b.index, running)) {
+        startMacro();
       } else {
         ble::keyTap(chord.usage, chord.mods);
       }
       break;
     }
-    case Action::MacroModifier:
-      editUi([&](ui::State& st) { st.draftChord ^= 1 << (b.index + 6); });
-      break;
-    case Action::MacroKeyPrev:
-    case Action::MacroKeyNext:
-      editUi([&](ui::State& st) {
-        st.draftChord = macros::stepKey(st.draftChord, a == Action::MacroKeyNext ? 1 : -1);
-      });
-      break;
-    case Action::MacroSave:
-    case Action::MacroReset: {
-      char key[12];
-      snprintf(key, sizeof(key), "macro%u_%u", s.macroTab, s.macroSlot);
-      const uint16_t value = a == Action::MacroSave ? s.draftChord : 0;
-      if (prefs.putUShort(key, value) != sizeof(value)) {
-        Serial.println("Failed to save macro");
+    case Action::MacroWait: draft.addWait(500); publishDraft(); break;
+    case Action::MacroUndo: draft.undo(); publishDraft(); break;
+    case Action::MacroClear: draft.clear(); publishDraft(); break;
+    case Action::MacroSave: {
+      if (!script::save(s.macroTab, s.macroSlot, draft)) {
+        Serial.println("[macro] save failed");
+        editUi([](ui::State& st) { st.confirming = ui::Action::None; });
         break;
       }
-      editUi([&](ui::State& st) { st.assignments[s.macroTab][s.macroSlot] = value; });
+      // The SD script replaces any older single-key assignment kept in settings.
+      char key[12];
+      snprintf(key, sizeof(key), "macro%u_%u", s.macroTab, s.macroSlot);
+      prefs.putUShort(key, 0);
+      editUi([&](ui::State& st) { st.assignments[s.macroTab][s.macroSlot] = 0; });
       goPage(ui::Page::Macros);
       break;
     }
@@ -838,7 +984,9 @@ void handleTouch(uint32_t now, const ui::State& s) {
       heldLight = ui::hitTest(s, ui::Views{v, wv}, downX, downY);
       holdStart = lightRepeat = now;
     }
-    owner = (!s.homeMenu && isInputPage(s.page) && !pairing && s.dropdown == ui::Dropdown::None && downY >= g.headerH) ? Owner::Body : Owner::Buttons;
+    const bool editorKeys = s.page == ui::Page::MacroEditor && inside(g.kb, downX, downY);
+    owner = (!s.homeMenu && (isInputPage(s.page) || editorKeys) && !pairing && s.dropdown == ui::Dropdown::None &&
+             downY >= g.headerH) ? Owner::Body : Owner::Buttons;
   }
 
   if (owner == Owner::Body) {
@@ -1019,6 +1167,9 @@ void housekeeping(uint32_t now, const ui::State& s) {
 
 }  // namespace
 
+// Survives a crash reset (not power loss); counts back-to-back crashes for the Reader safety net.
+RTC_NOINIT_ATTR uint32_t crashBoots;
+
 void setup() {
   BoardConfig::holdPowerRails();  // GPIO1 high: panel + SD rail on
   Serial.begin(115200);
@@ -1031,21 +1182,22 @@ void setup() {
   // so the next reboot doesn't fall back to the reader.
   esp_ota_mark_app_valid_cancel_rollback();
 
-  // Escape hatch: hold the RIGHT page key while powering on to boot the Reader.
-  // (Not the left key: it's GPIO0, the chip's boot-mode pin. Holding it at
-  // power-on starts the USB flashing mode instead.)
-  bool held = true;
-  for (int i = 0; i < 10 && held; ++i) {  // ~150 ms, past switch bounce
-    delay(15);
-    held = digitalRead(7) == LOW;  // Right key = GPIO7, active-low
-  }
-  if (held) {
+  // No hidden key-at-boot jump to the Reader any more (it misfired after sleep and woke the Reader).
+  // Switch from Settings > Switch to Reader. Safety net only: if Tools crashes 3 times in a row,
+  // boot the Reader so a broken Tools build can never trap the device.
+  const esp_reset_reason_t reset = esp_reset_reason();
+  const bool crashed = reset == ESP_RST_PANIC || reset == ESP_RST_INT_WDT || reset == ESP_RST_TASK_WDT ||
+                       reset == ESP_RST_WDT;
+  crashBoots = crashed ? crashBoots + 1 : 0;
+  if (crashBoots >= 3) {
+    crashBoots = 0;
     if (const esp_partition_t* reader = readerPartition()) {
-      Serial.println("[x4c] right page key held at boot: switching to the Reader");
+      Serial.println("[x4c] Tools crashed 3 times: starting the Reader");
       esp_ota_set_boot_partition(reader);
       esp_restart();
     }
   }
+  keepToolsAsBootApp();
 
   ledcAttach(LIGHT_COOL, 25000, 10);
   ledcAttach(LIGHT_WARM, 25000, 10);
@@ -1075,30 +1227,6 @@ void setup() {
                 uiState.readerAvailable ? "yes" : "no");
 }
 
-void refreshKeyOutline(const uint32_t now, const ui::Page page) {
-  static uint32_t seen = 0, keyAt = 0, drawnAt = 0;
-  static bool pending = false, drawn = false;
-  const uint32_t serial = keyboard.pressSerial();
-  if (serial != seen) {
-    seen = serial;
-    keyAt = now;
-    pending = true;
-  }
-  if ((page != ui::Page::Keyboard && page != ui::Page::Combo) || now - keyAt >= 480) {
-    pending = false;
-    if (drawn) {
-      editUi([](ui::State& s) { s.lastKeyX = s.lastKeyY = -1; });
-      drawn = false;
-    }
-  } else if (pending && now - drawnAt >= 155) {
-    const auto& cap = keyboard.lastPressed();
-    editUi([&](ui::State& s) { s.lastKeyX = cap.x; s.lastKeyY = cap.y; });
-    drawnAt = now;
-    drawn = true;
-    pending = false;
-  }
-}
-
 void loop() {
   const uint32_t now = millis();
   input.update();
@@ -1106,6 +1234,6 @@ void loop() {
   handleTouch(now, s);
   handleButtons(now, s);
   housekeeping(now, s);
-  refreshKeyOutline(now, s.page);
+  playMacro(now);
   delay(5);
 }

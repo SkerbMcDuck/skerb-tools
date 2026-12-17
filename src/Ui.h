@@ -24,10 +24,11 @@ enum class Action : uint8_t {
   Header,  // tap on the header bar: Settings (or back, from Settings / Lab)
   Pair, CancelPair, Disconnect, PairMode, Screen, Speed, ScrollDir, TapClick, Computer, Light, OpenTools, Forget, Reader, PowerOff,
   OpenLayouts, LayoutCombo, LayoutKeyboard, LayoutTrackpad, LayoutMacros, OpenDevices, SelectDevice, ManageDevices, ForgetDevice,
+  Accel,
   BluetoothToggle, WifiToggle, GhostToggle, NightToggle,
   BrightnessDown, BrightnessSlider, BrightnessUp, WarmthDown, WarmthSlider, WarmthUp, LightToggle, WarmToggle,
   OpenLab, OpenWifi, WifiScan, WifiPrev, WifiNext, MacroTab, Macro,
-  MacroEdit, MacroKeyPrev, MacroKeyNext, MacroModifier, MacroSave, MacroReset,
+  MacroEdit, MacroWait, MacroUndo, MacroClear, MacroSave,
   LabScan, LabPrev, LabNext, LabDevice, LabBack, LabConnect, LabLinesPrev, LabLinesNext,
 };
 
@@ -39,7 +40,8 @@ struct State {
   int battery = -1;  // percent, -1 = unknown
   // Settings
   uint8_t orient = PORTRAIT;
-  uint8_t speed = 1;  // 0 slow, 1 normal, 2 fast
+  uint8_t speed = 2;  // index into kDpiSteps
+  bool acceleration = true;
   bool naturalScroll = true;
   bool tapToClick = true;
   bool mac = false;   // label keys Cmd/Opt instead of Win/Alt
@@ -63,9 +65,13 @@ struct State {
   char forgetAddress[18]{};
   uint8_t macroSlot = 0;
   bool editingMacros = false;
-  uint16_t draftChord = 0;
   uint8_t macroTab = 0;  // 0 Shortcuts, 1 Custom
 };
+
+// Pointer speed like a mouse's DPI: counts per inch of finger travel on the X4 Pro screen (about 217 px per inch).
+constexpr uint16_t kDpiSteps[] = {200, 300, 400, 600, 800, 1000, 1200, 1600, 2000, 2400, 3200};
+constexpr uint8_t kDpiCount = sizeof(kDpiSteps) / sizeof(kDpiSteps[0]);
+constexpr float kScreenPpi = 217.0f;
 
 struct Rect { int16_t x, y, w, h; };
 
@@ -95,11 +101,18 @@ struct FileView {
   uint8_t count = 0;
   bool detail = false, confirming = false;
 };
+// Macro tile labels and the editor's script text (owned by the main task, copied for drawing).
+struct MacroView {
+  char labels[2][12][24]{};
+  char draft[700]{};
+  uint8_t steps = 0;
+};
 struct Views {
 
   const lab::View& bt;
   const wifilab::View& wifi;
   const FileView* files = nullptr;
+  const MacroView* macros = nullptr;
 };
 int layout(const State& s, const Views& v, Button* out);  // max 24
 Button hitTest(const State& s, const Views& v, int x, int y);

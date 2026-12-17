@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "DisplayIcons.h"
 #include "Keyboard.h"
 #include "Macros.h"
 #include "fonts/Bungee28.h"
@@ -33,6 +34,7 @@ Geo geo(const State& s) {
     switch (s.page) {
       case Page::Trackpad: g.pad = {SIDE, 70, 800 - 2 * SIDE, 480 - 70 - 40}; break;
       case Page::Keyboard: g.kb = {6, 66, 788, 410}; break;
+      case Page::MacroEditor: g.kb = {6, 200, 788, 276}; break;
       case Page::Combo:
         g.kb = {4, 66, 540, 410};
         g.pad = {554, 66, 242, 410};
@@ -48,6 +50,7 @@ Geo geo(const State& s) {
         g.pad = {12, 94, 456, 250};
         g.kb = {4, 356, 472, 440};
         break;
+      case Page::MacroEditor: g.kb = {4, 400, 472, 396}; break;
       default: break;
     }
   }
@@ -129,7 +132,7 @@ int layout(const State& s, const Views& views, Button* out) {
       break;
     }
     case Page::Settings: {
-      Action a[18] = {Action::OpenFiles, Action::Pair, Action::OpenLayouts, Action::PairMode, Action::Speed, Action::ScrollDir, Action::TapClick,
+      Action a[18] = {Action::OpenFiles, Action::Pair, Action::PairMode, Action::Speed, Action::Accel, Action::ScrollDir, Action::TapClick,
                       Action::Computer, Action::BluetoothToggle, Action::WifiToggle,
                       Action::GhostToggle, Action::OpenTools, Action::Forget};
       int count = 13;
@@ -177,12 +180,13 @@ int layout(const State& s, const Views& views, Button* out) {
         out[n++] = {static_cast<int16_t>(g.w - SIDE - sideWidth), static_cast<int16_t>(y), sideWidth,
                     height, rows[row][2], 0};
       }
+      // Symbol toggles in one row: bulb = light, flame = warm, sun/moon = dark mode.
       const int y = top + 2 * (height + gap);
-      const int half = (inner - gap) / 2;
-      out[n++] = {SIDE, static_cast<int16_t>(y), static_cast<int16_t>(half), height, Action::LightToggle, 0};
-      out[n++] = {static_cast<int16_t>(SIDE + half + gap), static_cast<int16_t>(y),
-                  static_cast<int16_t>(half), height, Action::WarmToggle, 0};
-      out[n++] = {SIDE, static_cast<int16_t>(y + height + gap), static_cast<int16_t>(inner), height, Action::NightToggle, 0};
+      const int third = (inner - 2 * gap) / 3;
+      const Action toggles[] = {Action::LightToggle, Action::WarmToggle, Action::NightToggle};
+      for (int i = 0; i < 3; ++i)
+        out[n++] = {static_cast<int16_t>(SIDE + i * (third + gap)), static_cast<int16_t>(y), static_cast<int16_t>(third),
+                    height, toggles[i], 0};
       break;
     }
     case Page::Layouts: {
@@ -205,16 +209,14 @@ int layout(const State& s, const Views& views, Button* out) {
       break;
     }
     case Page::MacroEditor: {
+      // Script lines on top, then Wait / Undo / Clear / Save, then the keyboard to record keys with.
       constexpr int gap = 8;
-      const int width = (g.w - 2 * SIDE - gap) / 2;
-      const Action actions[] = {Action::MacroKeyPrev, Action::MacroKeyNext, Action::MacroModifier,
-                                Action::MacroModifier, Action::MacroModifier, Action::MacroModifier,
-                                Action::MacroReset, Action::MacroSave};
-      for (uint8_t i = 0; i < 8; ++i) {
-        out[n++] = {static_cast<int16_t>(SIDE + (i % 2) * (width + gap)),
-                    static_cast<int16_t>(top + (i / 2) * 65),
-                    static_cast<int16_t>(width), 56, actions[i], i};
-      }
+      const int width = (g.w - 2 * SIDE - 3 * gap) / 4;
+      const int y = g.kb.y - 64;
+      const Action actions[] = {Action::MacroWait, Action::MacroUndo, Action::MacroClear, Action::MacroSave};
+      for (uint8_t i = 0; i < 4; ++i)
+        out[n++] = {static_cast<int16_t>(SIDE + i * (width + gap)), static_cast<int16_t>(y),
+                    static_cast<int16_t>(width), 54, actions[i], i};
       break;
     }
     case Page::Macros: {
@@ -373,7 +375,7 @@ const char* title(Page p) {
     case Page::Keyboard: return "KEYBOARD";
     case Page::Combo: return "COMBO";
     case Page::Macros: return "MACROS";
-    case Page::MacroEditor: return "EDIT KEY";
+    case Page::MacroEditor: return "EDIT MACRO";
     case Page::Tools: return "TOOLS";
     case Page::WifiLab: return "WI-FI LAB";
     case Page::Settings: return "SETTINGS";
@@ -517,13 +519,9 @@ void drawKeyboard(GFXcanvas1& c, const State& s, const Rect& r) {
     } else if (k.kind == kb::Kind::Layer && k.label && strcmp(k.label, "Fn") == 0) {
       on = s.kbLayer == kb::FN;
     }
-    // High-contrast key feedback on a one-bit panel, no frontlight changes.
-    if (k.x == s.lastKeyX && k.y == s.lastKeyY && !on) on = true;
+    // No per-key press feedback: redrawing on every key made the panel flash and typing feel slower.
     pixelButton(c, k.x, k.y, k.w, k.h, on, 3);
     const uint16_t ink = on ? PAPER : INK;
-    if (k.x == s.lastKeyX && k.y == s.lastKeyY && k.w > 12 && k.h > 12) {
-      c.drawRect(k.x + 5, k.y + 5, k.w - 10, k.h - 10, ink);
-    }
     const int cx = k.x + k.w / 2, cy = k.y + k.h / 2;
     if (locked) c.fillRect(k.x + 8, k.y + k.h - 9, k.w - 16, 4, PAPER);  // lock bar
     const bool small = k.h < 60;  // short rows (landscape, combo) get smaller letters
@@ -540,7 +538,6 @@ void drawKeyboard(GFXcanvas1& c, const State& s, const Rect& r) {
 }
 
 const char* settingLabel(const State& s, Action a, char* buf, size_t n) {
-  static const char* speeds[] = {"Slow", "Normal", "Fast"};
   static const char* lights[] = {"Off", "Low", "High"};
   static const char* screens[] = {"Portrait", "Landscape", "Landscape 180", "Inverted"};
   const bool confirm = s.confirming == a;
@@ -566,7 +563,8 @@ const char* settingLabel(const State& s, Action a, char* buf, size_t n) {
     case Action::LayoutMacros: return "Shortcuts and macros";
     case Action::PairMode: return s.codePairing ? "Pairing: With code" : "Pairing: No code";
     case Action::Screen: snprintf(buf, n, "Screen: %s", screens[s.orient % 4]); return buf;
-    case Action::Speed: snprintf(buf, n, "Pointer speed: %s", speeds[s.speed % 3]); return buf;
+    case Action::Speed: snprintf(buf, n, "-   Pointer speed: %u DPI   +", static_cast<unsigned>(kDpiSteps[s.speed % kDpiCount])); return buf;
+    case Action::Accel: return s.acceleration ? "Acceleration: On" : "Acceleration: Off";
     case Action::ScrollDir: return s.naturalScroll ? "Scrolling: Natural" : "Scrolling: Standard";
     case Action::TapClick: return s.tapToClick ? "Tap to click: On" : "Tap to click: Off";
     case Action::Computer: return s.mac ? "Keys for: Mac / iPhone" : "Keys for: Windows / other";
@@ -605,16 +603,26 @@ void drawSettings(GFXcanvas1& c, const State& s, const Button* b, int n) {
       c.fillRect(b[i].x + 11, b[i].y + b[i].h - 13, (b[i].w - 22) * value / 100, 5, INK);
     }
     if (s.page == Page::MacroEditor) {
-      const char* labels[] = {"Previous key", "Next key", "Ctrl", "Shift", "Alt", "Win / Cmd", "Restore default", "Save"};
-      const unsigned index = b[i].index;
-      const bool active = index >= 2 && index <= 5 && (s.draftChord & (1 << (index + 6)));
-      if (active) pixelButton(c, b[i], true);
-      centered(c, &InterBold20, labels[index], b[i].x + b[i].w / 2, b[i].y + b[i].h / 2,
-               active ? PAPER : INK);
-      if (index == 7) {
-        macros::describe(s.draftChord, buf, sizeof(buf));
-        centered(c, &InterBold20, buf, geo(s).w / 2, b[i].y + b[i].h + 26, INK);
-      }
+      const char* labels[] = {"Wait", "Undo", "Clear", "Save"};
+      const bool save = b[i].index == 3;
+      if (save) pixelButton(c, b[i], true);
+      centered(c, &InterBold20, labels[b[i].index & 3], b[i].x + b[i].w / 2, b[i].y + b[i].h / 2, save ? PAPER : INK);
+      continue;
+    }
+    if (s.page == Page::Lights && (b[i].action == Action::LightToggle || b[i].action == Action::WarmToggle ||
+                                   b[i].action == Action::NightToggle)) {
+      const Action a = b[i].action;
+      const bool on = a == Action::LightToggle ? s.lightOn : a == Action::WarmToggle ? s.warmth >= 50 : s.nightMode;
+      const uint8_t* art = a == Action::LightToggle ? (s.lightOn ? icons::lightbulb : icons::lightbulb_off)
+                           : a == Action::WarmToggle ? icons::flame
+                                                     : (s.nightMode ? icons::moon : icons::sun);
+      pixelButton(c, b[i], on);
+      // drawBitmap draws the 1 bits; the art marks ink with 0, so draw the inverse in the needed colour.
+      const int ix = b[i].x + (b[i].w - icons::SIZE) / 2, iy = b[i].y + (b[i].h - icons::SIZE) / 2;
+      constexpr int stride = (icons::SIZE + 7) / 8;
+      for (int yy = 0; yy < icons::SIZE; ++yy)
+        for (int xx = 0; xx < icons::SIZE; ++xx)
+          if (!(art[yy * stride + xx / 8] & (0x80 >> (xx & 7)))) c.drawPixel(ix + xx, iy + yy, on ? PAPER : INK);
       continue;
     }
     const char* label = settingLabel(s, b[i].action, buf, sizeof(buf));
@@ -751,6 +759,36 @@ void drawLabDevice(GFXcanvas1& c, const State& s, const lab::View& lv, const But
 }
 
 
+// The script being recorded: the last lines that fit, above the buttons.
+void drawMacroDraft(GFXcanvas1& c, const MacroView* m, const Geo& g) {
+  const int top = g.headerH + 10, bottom = g.kb.y - 72, lineH = 26;
+  c.drawRect(SIDE, top, g.w - 2 * SIDE, bottom - top, INK);
+  if (!m || !m->draft[0]) {
+    textAt(c, &Inter18, "Type keys below to record them.", SIDE + 12, top + 22, INK, -1);
+    textAt(c, &Inter18, "Ctrl / Alt / Win work like on a real keyboard.", SIDE + 12, top + 50, INK, -1);
+    textAt(c, &Inter18, "Wait adds a half-second pause.", SIDE + 12, top + 78, INK, -1);
+    textAt(c, &Inter18, "Or write /macros files on a PC.", SIDE + 12, top + 106, INK, -1);
+    return;
+  }
+  const int rows = (bottom - top - 8) / lineH;
+  const char* lines[40];
+  int count = 0;
+  for (const char* p = m->draft; *p && count < 40;) {
+    lines[count++] = p;
+    const char* nl = strchr(p, '\n');
+    if (!nl) break;
+    p = nl + 1;
+  }
+  const int first = count > rows ? count - rows : 0;
+  for (int i = first; i < count; ++i) {
+    const char* nl = strchr(lines[i], '\n');
+    char line[40];
+    const int len = nl ? static_cast<int>(nl - lines[i]) : static_cast<int>(strlen(lines[i]));
+    snprintf(line, sizeof(line), "%.*s%s", len > 34 ? 33 : len, lines[i], len > 34 ? "..." : "");
+    textAt(c, &Inter18, line, SIDE + 12, top + 18 + (i - first) * lineH, INK, -1);
+  }
+}
+
 void drawTools(GFXcanvas1& c, const Button* b, int n) {
   for (int i = 1; i < n; ++i) {
     pixelButton(c, b[i], false);
@@ -761,7 +799,7 @@ void drawTools(GFXcanvas1& c, const Button* b, int n) {
   }
 }
 
-void drawMacros(GFXcanvas1& c, const State& s, const Button* b, int n, const Geo& g) {
+void drawMacros(GFXcanvas1& c, const State& s, const Button* b, int n, const Geo& g, const MacroView* labels) {
   for (int i = 1; i < n; ++i) {
     const Button& k = b[i];
     const int cx = k.x + k.w / 2, cy = k.y + k.h / 2;
@@ -773,12 +811,23 @@ void drawMacros(GFXcanvas1& c, const State& s, const Button* b, int n, const Geo
       pixelButton(c, k, s.editingMacros);
       centered(c, &InterBold20, s.editingMacros ? "Done" : "Edit", cx, cy, s.editingMacros ? PAPER : INK);
     } else if (k.action == Action::Macro) {
-      pixelButton(c, k, false);
-      const macros::Macro& m = macros::get(s.macroTab, k.index);
-      char chord[32];
-      const uint16_t assigned = s.assignments[s.macroTab][k.index];
-      if (assigned) macros::describe(assigned, chord, sizeof(chord));
-      centered(c, &Inter18, assigned ? chord : m.label, cx, cy, INK);
+      pixelButton(c, k, s.editingMacros);
+      const char* label = labels ? labels->labels[s.macroTab % 2][k.index % 12] : "";
+      if (!label[0]) label = macros::get(s.macroTab, k.index).label;
+      // Long script summaries are cut to the tile, ending in "..".
+      char fit[24];
+      snprintf(fit, sizeof(fit), "%s", label);
+      int16_t x1, y1;
+      uint16_t tw, th;
+      c.setFont(&Inter18);
+      for (size_t len = strlen(fit); len > 3; --len) {
+        c.getTextBounds(fit, 0, 0, &x1, &y1, &tw, &th);
+        if (tw <= k.w - 12) break;
+        fit[len - 3] = '.';
+        fit[len - 2] = '.';
+        fit[len - 1] = 0;
+      }
+      centered(c, &Inter18, fit, cx, cy, s.editingMacros ? PAPER : INK);
     }
   }
   (void)g;
@@ -870,7 +919,13 @@ static void renderPage(GFXcanvas1& c, const State& s, const Views& views) {
       }
       break;
     }
-    case Page::Macros: drawMacros(c, s, b, n, g); break;
+    case Page::Macros: drawMacros(c, s, b, n, g, views.macros); break;
+    case Page::MacroEditor: {
+      drawSettings(c, s, b, n);
+      drawMacroDraft(c, views.macros, g);
+      drawKeyboard(c, s, g.kb);
+      break;
+    }
     case Page::Tools: drawTools(c, b, n); break;
     case Page::WifiLab: drawWifi(c, s, views.wifi, b, n, g); break;
     case Page::Trackpad: drawPad(c, s, g.pad, true, g); break;
@@ -879,7 +934,6 @@ static void renderPage(GFXcanvas1& c, const State& s, const Views& views) {
       drawPad(c, s, g.pad, false, g);
       drawKeyboard(c, s, g.kb);
       break;
-    case Page::MacroEditor:
     case Page::Devices:
     case Page::Lights:
     case Page::Layouts:

@@ -232,7 +232,8 @@ void begin(const char* deviceName, bool codePairing, bool connectable) {
   acceptConnections = connectable;
   devName = deviceName;
   NimBLEDevice::init(devName);
-  NimBLEDevice::setPower(3);  // dBm; plenty for across-the-room
+  // +9 dBm: a weak PC adapter (e.g. a desktop with no antenna fitted) must hear the X4 to finish connecting.
+  NimBLEDevice::setPower(9);
   applySecurity(codePairing);
 
   server = NimBLEDevice::createServer();
@@ -271,7 +272,7 @@ void startPairing(uint32_t durationMs) {
   selectedHost[0] = 0;
   st.switching = false;
   st.failed = false;
-  st.attempts = 0;
+  // Keep "Links this session" counting across pairing attempts: 0 after trying means the PC never connected.
   st.stage = 0;
   st.reason = 0;
   st.pairing = true;
