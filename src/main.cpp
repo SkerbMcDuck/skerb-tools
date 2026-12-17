@@ -1,0 +1,1239 @@
+// X4 Pro Controller — turns the Xteink X4 Pro into a Bluetooth trackpad and
+// keyboard (plus a Bluetooth Lab), in the Skerb Reader look.
+//
+// Threads: the main loop owns touch, buttons, and Bluetooth reports; a separate
+// UI task owns the e-ink panel, so a ~0.3-0.6 s screen refresh never stalls
+// the pointer.
+
+#include <Adafruit_GFX.h>
+#include <Arduino.h>
+#include <BatteryMonitor.h>
+#include <BoardConfig.h>
+#include <EInkDisplay.h>
+#include <InputManager.h>
+#include <PowerManager.h>
+#include <Preferences.h>
+#include <SDCardManager.h>
+#include <XteinkDetect.h>
+ #include <algorithm>
+#include <esp_ota_ops.h>
+#include <new>
+#include <esp_sleep.h>
+
+#include "BleHid.h"
+#include "Keyboard.h"
+#include "Lab.h"
+#include "MacroScript.h"
+#include "Macros.h"
+#include "SleepArt.h"
+#include "WifiLab.h"
+#include "Trackpad.h"
+#include "Ui.h"
+
+// Board tag in CrossInk's format. CrossInk's "SD Card Firmware Update" accepts
+// untagged images too; the tag makes it refuse this file on any other board.
+extern "C" __attribute__((used)) const char kBoardTag[] = "CROSSPOINT-BOARD-V1:x4pro;";
+
+namespace {
+
+// ------------------------------------------------------------- hardware --
+const auto& kPins = BoardConfig::XTEINK_X4_PRO.display;
+EInkDisplay display(kPins.sclk, kPins.mosi, kPins.cs, kPins.dc, kPins.rst, kPins.busy);
+InputManager input;
+BatteryMonitor batteryMon;
+Preferences prefs;
+
+constexpr int LIGHT_COOL = 8, LIGHT_WARM = 9;  // frontlight PWM channels (confirmed pins)
+
+constexpr uint32_t SLEEP_IDLE_CONNECTED_MS = 20UL * 60 * 1000;
+constexpr uint32_t SLEEP_IDLE_ALONE_MS = 5UL * 60 * 1000;
+constexpr uint32_t POWER_HOLD_MS = 1500;
+constexpr uint32_t HOME_DRAG_MS = 250;
+constexpr int TAP_SLOP = 40;
+
+// ------------------------------------------------------------ UI thread --
+SemaphoreHandle_t uiLock;
+TaskHandle_t uiTaskHandle;
+ui::State uiState;          // guarded by uiLock
+uint32_t uiStateGen = 0;    // bumps on every change
+volatile bool uiIdle = true;
+volatile uint32_t uiDrawnGen = 0;
+GFXcanvas1* canvas = nullptr;
+lab::View labView;         // the UI task's copies, refreshed before each draw
+wifilab::View wifiView;
+
+// Canvas rotation per orientation. Portrait matches CrossInk's "Portrait".
+uint8_t rotationFor(uint8_t orient) { return orient == ui::INVERTED ? 1 : orient == ui::LANDSCAPE ? 0 : orient == ui::LANDSCAPE_FLIPPED ? 2 : 3; }
+
+ui::FileView fileView, drawnFiles;
+ui::MacroView macroView, drawnMacros;  // macro tile labels + editor text, see publishDraft()
+GFXcanvas1* sleepCanvas = nullptr;  // Tools sleep picture, made just before sleeping
+void drawSleepPicture();
+void keepToolsAsBootApp();
+void uiTask(void*) {
+  uint32_t drawnGen = 0;
+  ui::Page drawnPage = ui::Page::Asleep;
+  int fastCount = 0;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+    xSemaphoreTake(uiLock, portMAX_DELAY);
+    const ui::State s = uiState;
+    const uint32_t gen = uiStateGen;
+    if (s.page == ui::Page::Files && gen != drawnGen) drawnFiles = fileView;
+    if ((s.page == ui::Page::Macros || s.page == ui::Page::MacroEditor) && gen != drawnGen) drawnMacros = macroView;
+    xSemaphoreGive(uiLock);
+    if (gen == drawnGen) continue;
+
+    uiIdle = false;
+    lab::snapshot(labView);
+    wifilab::snapshot(wifiView);
+    if (s.page == ui::Page::Asleep && sleepCanvas) {
+      // A picture from /sleep-tools, shown as is (never inverted by dark mode).
+      display.setInverted(false);
+      display.setFramebuffer(sleepCanvas->getBuffer());
+    } else {
+      canvas->setRotation(rotationFor(s.orient));
+      ui::render(*canvas, s, ui::Views{labView, wifiView, &drawnFiles, &drawnMacros});
+      display.setInverted(s.nightMode);
+      display.setFramebuffer(canvas->getBuffer());
+    }
+    // Page changes get a cleaner refresh; small status updates use the fast
+    // one, with a periodic cleaner pass to clear e-ink ghosting.
+    static uint8_t drawnOrient = 0xFF;
+    const bool newPage = s.page != drawnPage || s.orient != drawnOrient;
+    drawnOrient = s.orient;
+    if (newPage || ++fastCount >= 15 || s.page == ui::Page::Asleep) {
+      display.displayBuffer(EInkDisplay::HALF_REFRESH);
+      fastCount = 0;
+    } else {
+      display.displayBuffer(EInkDisplay::FAST_REFRESH);
+    }
+    drawnGen = gen;
+    drawnPage = s.page;
+    uiDrawnGen = gen;
+    uiIdle = true;
+  }
+}
+
+template <typename F>
+uint32_t editUi(F&& change) {
+  xSemaphoreTake(uiLock, portMAX_DELAY);
+  change(uiState);
+  const uint32_t gen = ++uiStateGen;
+  xSemaphoreGive(uiLock);
+  xTaskNotifyGive(uiTaskHandle);
+  return gen;
+}
+
+// Block until the panel shows at least generation `gen` (or 5 s pass).
+void waitDrawn(uint32_t gen) {
+  const uint32_t start = millis();
+  while (static_cast<int32_t>(uiDrawnGen - gen) < 0 && millis() - start < 5000) delay(20);
+}
+
+ui::State readUi() {
+  xSemaphoreTake(uiLock, portMAX_DELAY);
+  const ui::State s = uiState;
+  xSemaphoreGive(uiLock);
+  return s;
+}
+
+// ------------------------------------------------------------ settings --
+struct Settings {
+  uint8_t orient = ui::PORTRAIT;
+  uint8_t speed = 2;  // index into ui::kDpiSteps (400 DPI)
+  bool acceleration = true;
+  bool naturalScroll = true;
+  bool tapToClick = true;
+  bool mac = false;
+  bool lightOn = false;
+  uint8_t brightness = 15, warmth = 50;
+  bool codePairing = true;
+  bool bluetoothOff = false, wifiOff = false, nightMode = false;
+} settings;
+
+
+void loadSettings() {
+  prefs.begin("x4ctl", false);
+  // Rotate is gone: an old sideways choice broke Home, so Tools always starts in portrait.
+  settings.orient = ui::PORTRAIT;
+  // Old Slow / Normal / Fast map to 300 / 400 / 600 DPI.
+  const uint8_t oldSpeed = prefs.getUChar("speed", 1) % 3;
+  settings.speed = prefs.getUChar("dpi", oldSpeed == 0 ? 1 : oldSpeed == 1 ? 2 : 3) % ui::kDpiCount;
+  settings.acceleration = prefs.getBool("accel", true);
+  settings.naturalScroll = prefs.getBool("natural", true);
+  settings.tapToClick = prefs.getBool("tapclick", true);
+  settings.mac = prefs.getBool("mac", false);
+  const uint8_t previousLight = prefs.getUChar("light", 0);
+  settings.lightOn = prefs.getBool("lightOn", previousLight != 0);
+  settings.brightness = std::clamp<uint8_t>(prefs.getUChar("brightness", previousLight == 2 ? 31 : 6), 1, 100);
+  settings.warmth = std::min<uint8_t>(prefs.getUChar("warmth", 50), 100);
+  settings.codePairing = prefs.getBool("codepair", true);
+  settings.bluetoothOff = prefs.getBool("btoff", false);
+  settings.wifiOff = prefs.getBool("wifioff", false);
+  settings.nightMode = prefs.getBool("night", false);
+}
+
+void saveSettings() {
+  prefs.putUChar("orient", settings.orient);
+  prefs.putUChar("dpi", settings.speed);
+  prefs.putBool("accel", settings.acceleration);
+  prefs.putBool("natural", settings.naturalScroll);
+  prefs.putBool("tapclick", settings.tapToClick);
+  prefs.putBool("mac", settings.mac);
+  prefs.putBool("lightOn", settings.lightOn);
+  prefs.putUChar("brightness", settings.brightness);
+  prefs.putUChar("warmth", settings.warmth);
+  prefs.putBool("codepair", settings.codePairing);
+  prefs.putBool("btoff", settings.bluetoothOff);
+  prefs.putBool("wifioff", settings.wifiOff);
+  prefs.putBool("night", settings.nightMode);
+}
+
+// ------------------------------------------------------- reader switch --
+// CrossInk / Skerb Reader lives in the other app slot when this firmware was
+// installed via the reader's SD-card update. Switching changes which slot boots.
+const esp_partition_t* readerPartition() {
+  const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
+  esp_app_desc_t desc;
+  if (!other || esp_ota_get_partition_description(other, &desc) != ESP_OK) return nullptr;
+  // Every Arduino build reports the same project name, so compare the image
+  // hash instead: an identical hash means the other slot is a copy of us.
+  if (memcmp(desc.app_elf_sha256, esp_app_get_description()->app_elf_sha256, sizeof(desc.app_elf_sha256)) == 0)
+    return nullptr;
+  return other;
+}
+
+// ------------------------------------------------------- mouse buttons --
+// Buttons can be held by a gesture (tap-and-drag) and by physical keys at the
+// same time; the host sees the union.
+uint8_t gestureHeld = 0, physicalHeld = 0, sentHeld = 0;
+void applyHeld() {
+  const uint8_t want = gestureHeld | physicalHeld;
+  if (want != sentHeld) {
+    sentHeld = want;
+    ble::mouseHeld(want);
+  }
+}
+
+struct BleSink : TrackpadSink {
+  void move(int dx, int dy) override { ble::mouseMove(dx, dy); }
+  void scroll(int v, int h) override { ble::mouseScroll(v, h); }
+  void click(uint8_t b) override { ble::mouseClick(b); }
+  void setHeld(uint8_t b) override {
+    gestureHeld = b;
+    applyHeld();
+  }
+} bleSink;
+Trackpad trackpad(bleSink);
+
+// ------------------------------------------------------------- macros --
+script::Script draft;    // the macro being recorded in the editor
+script::Script running;  // the macro being played
+bool recording = false;  // editor open: keys go into `draft`, not to the computer
+void publishDraft();
+
+struct KeySink : kb::KeySink {
+  void key(uint8_t usage, uint8_t mods) override {
+    if (recording) {
+      draft.addKey(usage, mods);
+      publishDraft();
+    } else {
+      ble::keyTap(usage, mods);
+    }
+  }
+  void media(uint16_t usage) override {
+    if (recording) {
+      draft.addMedia(usage);
+      publishDraft();
+    } else {
+      ble::mediaTap(usage);
+    }
+  }
+} keySink;
+
+void publishDraft() {
+  static char text[sizeof(ui::MacroView::draft)];
+  script::format(draft, text, sizeof(text));
+  editUi([](ui::State&) {
+    memcpy(macroView.draft, text, sizeof(text));
+    macroView.steps = draft.count;
+  });
+}
+
+// Tile labels: the script's NAME (or a short summary), else the old single-key assignment, else the default.
+void loadMacroLabels() {
+  ui::MacroView next = macroView;
+  const ui::State s = readUi();
+  for (int page = 0; page < macros::PAGES; ++page) {
+    for (int slot = 0; slot < macros::PER_PAGE; ++slot) {
+      char* label = next.labels[page][slot];
+      label[0] = 0;
+      if (script::load(page, slot, running)) {
+        script::summary(running, label, sizeof(next.labels[0][0]));
+      } else if (const uint16_t assigned = s.assignments[page][slot]) {
+        macros::describe(assigned, label, sizeof(next.labels[0][0]));
+      }
+    }
+  }
+  running.clear();
+  editUi([&](ui::State&) { memcpy(macroView.labels, next.labels, sizeof(next.labels)); });
+}
+
+// Macro player: one step at a time from loop(), so the trackpad keeps working while it plays.
+int runStep = -1;
+uint16_t runChar = 0;
+uint32_t runAt = 0;
+
+void startMacro() {
+  runStep = running.count ? 0 : -1;
+  runChar = 0;
+  runAt = millis();
+}
+
+void playMacro(uint32_t now) {
+  if (runStep < 0 || static_cast<int32_t>(now - runAt) < 0) return;
+  if (runStep >= running.count || !ble::connected()) {
+    runStep = -1;
+    return;
+  }
+  const script::Step& st = running.steps[runStep];
+  uint32_t pause = 20;  // between steps, so hosts never drop a key
+  switch (st.op) {
+    case script::Op::Key: ble::keyTap(static_cast<uint8_t>(st.code), st.mods); break;
+    case script::Op::Text: {
+      uint8_t usage = 0, mods = 0;
+      if (runChar < st.textLen && kb::asciiToHid(running.text[st.textAt + runChar], usage, mods))
+        ble::keyTap(usage, mods);
+      if (++runChar < st.textLen) {
+        runAt = now + 12;
+        return;
+      }
+      runChar = 0;
+      break;
+    }
+    case script::Op::Wait: pause = static_cast<uint32_t>(st.a); break;
+    case script::Op::Media: ble::mediaTap(st.code); break;
+    case script::Op::Click: ble::mouseClick(static_cast<uint8_t>(st.code)); break;
+    case script::Op::Move: ble::mouseMove(st.a, st.b); break;
+    case script::Op::Scroll: ble::mouseScroll(st.a, 0); break;
+  }
+  ++runStep;
+  runAt = now + pause;
+}
+kb::Keyboard keyboard(keySink);
+
+// ---------------------------------------------------------------- input --
+enum class Owner : uint8_t { None, Body, Buttons };
+Owner owner = Owner::None;
+int downX = 0, downY = 0, lastX = 0, lastY = 0;
+uint32_t lastActivity = 0;
+uint32_t homeDownSince = 0;
+bool homeDragging = false;
+ui::Page beforeLights = ui::Page::Combo;
+ui::Page lastMode = ui::Page::Combo;  // Trackpad / Keyboard / Combo, for leaving Settings & Lab
+uint32_t confirmUntil = 0;
+Trackpad::Point lastPad[Trackpad::MAX_POINTS];
+uint8_t lastPadCount = 0;
+
+// Scratch copy of the Lab list for the main task (big: keep it off the stack).
+lab::View v;
+
+// Pages where the body takes pad / key touches.
+bool isInputPage(ui::Page p) { return p == ui::Page::Trackpad || p == ui::Page::Keyboard || p == ui::Page::Combo; }
+// The layouts Home cycles through (where Settings / Tools return to).
+bool isModePage(ui::Page p) { return isInputPage(p) || p == ui::Page::Macros; }
+wifilab::View wv;  // main-task scratch copy
+
+void applyLight(ui::Page page) {
+  const int duty = page != ui::Page::Asleep && settings.lightOn ? settings.brightness * 1023 / 100 : 0;
+  const int cool = std::min(1023, duty * (100 - settings.warmth) / 50);
+  const int warm = std::min(1023, duty * settings.warmth / 50);
+  ledcWrite(LIGHT_COOL, cool);
+  ledcWrite(LIGHT_WARM, warm);
+}
+
+void syncKeyboardToUi() {
+  editUi([](ui::State& s) {
+    s.kbLayer = keyboard.layer();
+    s.kbShift = keyboard.shift();
+    s.kbModsOnce = keyboard.modsOnce();
+    s.kbModsLocked = keyboard.modsLocked();
+  });
+}
+
+// Point the keyboard's touch area at wherever this page/orientation draws it.
+void placeKeyboard(ui::Page p) {
+  ui::State probe = readUi();
+  probe.page = p;
+  probe.orient = settings.orient;
+  const ui::Geo g = ui::geo(probe);
+  if (g.kb.w) keyboard.setArea(g.kb.x, g.kb.y, g.kb.w, g.kb.h);
+}
+
+void goPage(ui::Page p) {
+  trackpad.reset();
+  keyboard.reset();
+  owner = Owner::None;
+  lastPadCount = 0;
+  physicalHeld = 0;
+  homeDragging = false;
+  applyHeld();
+  if (isModePage(p)) lastMode = p;
+  recording = p == ui::Page::MacroEditor;
+  if (p == ui::Page::Macros) loadMacroLabels();
+  placeKeyboard(p);
+  editUi([&](ui::State& s) {
+    s.page = p;
+    s.homeMenu = false;
+    s.dropdown = ui::Dropdown::None;
+    s.confirming = ui::Action::None;
+  });
+  applyLight(p);
+}
+
+void syncSettingsToUi() {
+  trackpad.config.speed = ui::kDpiSteps[settings.speed] / ui::kScreenPpi;
+  trackpad.config.acceleration = settings.acceleration;
+  trackpad.config.naturalScroll = settings.naturalScroll;
+  trackpad.config.tapToClick = settings.tapToClick;
+  keyboard.setMac(settings.mac);
+  editUi([](ui::State& s) {
+    s.orient = settings.orient;
+    s.speed = settings.speed;
+    s.acceleration = settings.acceleration;
+    s.naturalScroll = settings.naturalScroll;
+    s.tapToClick = settings.tapToClick;
+    s.mac = settings.mac;
+    s.lightOn = settings.lightOn;
+    s.brightness = settings.brightness;
+    s.warmth = settings.warmth;
+    s.codePairing = settings.codePairing;
+    s.bluetoothOff = settings.bluetoothOff;
+    s.wifiOff = settings.wifiOff;
+    s.nightMode = settings.nightMode;
+  });
+}
+
+[[noreturn]] void powerOff() {
+  trackpad.reset();
+  physicalHeld = gestureHeld = 0;
+  applyHeld();
+  keepToolsAsBootApp();
+  drawSleepPicture();
+  if (SdMan.ready()) SdMan.shutdown();
+  applyLight(ui::Page::Asleep);
+  // Draw the "Asleep" screen (it stays visible: e-ink holds it unpowered).
+  waitDrawn(editUi([](ui::State& s) { s.page = ui::Page::Asleep; }));
+  vTaskSuspend(uiTaskHandle);
+  display.deepSleep();
+  if (!input.prepareForDeepSleep()) Serial.println("[x4c] touch sleep prep failed");
+  // Same order CrossInk uses on the X4 Pro: keep the power latch held,
+  // cut the touch/SD rails, then wake on the power button.
+  for (const int8_t pin : {BoardConfig::ACTIVE.power.latch0, BoardConfig::ACTIVE.power.latch1}) {
+    if (pin < 0 || BoardConfig::latchConflictsWithBus(pin)) continue;
+    const auto latch = static_cast<gpio_num_t>(pin);
+    gpio_hold_dis(latch);
+    gpio_set_direction(latch, GPIO_MODE_OUTPUT);
+    gpio_set_level(latch, 1);
+    gpio_hold_en(latch);
+  }
+  freeink::PowerManager::powerDownRailsForSleep();
+  freeink::PowerManager::waitForPowerButtonRelease();
+  esp_sleep_config_gpio_isolate();
+  freeink::PowerManager::armPowerButtonWakeup();
+  gpio_deep_sleep_hold_en();
+  esp_deep_sleep_start();
+  for (;;) {}
+}
+
+// Pick and draw the sleep picture (before the SD card is shut down). Falls back to the "Asleep" page.
+void drawSleepPicture() {
+  if (sleepCanvas) return;
+  auto* picture = new (std::nothrow) GFXcanvas1(EInkDisplay::DISPLAY_WIDTH, EInkDisplay::DISPLAY_HEIGHT);
+  if (!picture || !picture->getBuffer()) {
+    delete picture;
+    return;
+  }
+  picture->setRotation(rotationFor(ui::PORTRAIT));
+  if (sleepart::drawRandom(*picture)) {
+    sleepCanvas = picture;
+  } else {
+    delete picture;
+  }
+}
+
+// Make sure a wake from sleep (or any reset) comes back into Tools, never the Reader.
+void keepToolsAsBootApp() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  const esp_partition_t* boot = esp_ota_get_boot_partition();
+  if (running && boot != running && esp_ota_set_boot_partition(running) != ESP_OK)
+    Serial.println("[x4c] could not keep Tools as the boot app");
+}
+
+void openReader() {
+  const esp_partition_t* reader = readerPartition();
+  if (!reader) return;
+  if (SdMan.ready() && !SdMan.shutdown()) return;
+  if (esp_ota_set_boot_partition(reader) != ESP_OK) return;
+  // Switch fast: no goodbye screen. Only wait for a refresh already in progress to finish.
+  for (int i = 0; i < 150 && !uiIdle; ++i) delay(10);
+  vTaskSuspend(uiTaskHandle);
+  esp_restart();
+}
+
+bool needsConfirm(ui::Action a) { return a == ui::Action::Forget || a == ui::Action::Reader; }
+
+void changed() {
+  saveSettings();
+  syncSettingsToUi();
+}
+
+// Find a device in the Lab list by address.
+bool labDevice(const char* addr, lab::Device& out) {
+  lab::snapshot(v);
+  for (int i = 0; i < v.count; ++i)
+    if (strcmp(v.dev[i].addr, addr) == 0) {
+      out = v.dev[i];
+      return true;
+    }
+  return false;
+}
+
+void labPageStep(int dir) {
+  lab::snapshot(v);
+  editUi([&](ui::State& st) {
+    const int per = ui::labRowsPerPage(st), pages = v.count ? (v.count + per - 1) / per : 1;
+    st.labPage = static_cast<uint8_t>((st.labPage + pages + dir) % pages);
+  });
+}
+
+void labLinesStep(int dir) {
+  lab::snapshot(v);
+  editUi([&](ui::State& st) {
+    const int per = ui::labLinesPerPage(st), pages = v.lineCount ? (v.lineCount + per - 1) / per : 1;
+    st.labLinePage = static_cast<uint8_t>((st.labLinePage + pages + dir) % pages);
+  });
+}
+
+void wifiPageStep(int dir) {
+  wifilab::snapshot(wv);
+  editUi([&](ui::State& st) {
+    const int per = ui::wifiRowsPerPage(st), pages = wv.count ? (wv.count + per - 1) / per : 1;
+    st.wifiPage = static_cast<uint8_t>((st.wifiPage + pages + dir) % pages);
+  });
+}
+
+void syncRadioSettings() {
+  if (settings.bluetoothOff) {
+    lab::stopScan();
+    lab::disconnect();
+    ble::disconnect();
+  }
+  if (settings.wifiOff) wifilab::stop();
+  changed();
+}
+
+void editLight(const ui::Button& button, const int x, const int step) {
+  using ui::Action;
+  const auto level = [&](int current, const Action down, const Action slider) {
+    if (button.action == slider) {
+      return std::clamp((x - button.x) * 100 / (button.w - 1), 0, 100);
+    }
+    return std::clamp(current + (button.action == down ? -step : step), 0, 100);
+  };
+  const bool brightness = button.action == Action::BrightnessDown || button.action == Action::BrightnessUp ||
+                          button.action == Action::BrightnessSlider;
+  if (brightness) {
+    const int value = level(settings.lightOn ? settings.brightness : 0, Action::BrightnessDown,
+                            Action::BrightnessSlider);
+    settings.lightOn = value > 0;
+    if (value) settings.brightness = value;
+  } else {
+    settings.warmth = level(settings.warmth, Action::WarmthDown, Action::WarmthSlider);
+  }
+  applyLight(ui::Page::Lights);
+  editUi([](ui::State& s) {
+    s.lightOn = settings.lightOn;
+    s.brightness = settings.brightness;
+    s.warmth = settings.warmth;
+  });
+}
+
+bool lightSlider(ui::Action action) {
+  return action == ui::Action::BrightnessSlider || action == ui::Action::WarmthSlider;
+}
+
+bool lightStepButton(ui::Action action) {
+  using ui::Action;
+  return action == Action::BrightnessDown || action == Action::BrightnessUp ||
+         action == Action::WarmthDown || action == Action::WarmthUp;
+}
+
+namespace files {
+String folder = "/";
+String paths[6], selected;
+uint32_t offset = 0;
+bool more = false;
+uint64_t selectedSize = 0;
+char name[1024];
+ui::FileView next;
+
+void publish() {
+  editUi([](ui::State&) { fileView = next; });
+}
+
+void list() {
+  selected = "";
+  next = {};
+  more = false;
+  snprintf(next.title, sizeof(next.title), "Page %lu   %.26s", (unsigned long)(offset / 6 + 1), folder.c_str());
+  if (!SdMan.begin()) {
+    strcpy(next.title, "Card unavailable. Tap Refresh.");
+    publish();
+    return;
+  }
+  FsFile dir = SdMan.open(folder.c_str());
+  if (!dir || !dir.isDir()) {
+    dir.close();
+    strcpy(next.title, "Cannot open folder");
+    publish();
+    return;
+  }
+  FsFile entry;
+  uint32_t index = 0;
+  while (entry.openNext(&dir, O_RDONLY)) {
+    const bool valid = entry.getName(name, sizeof(name)) && name[0] &&
+                       strcmp(name, ".") && strcmp(name, "..") && !strchr(name, '/');
+    const bool directory = entry.isDir();
+    entry.close();
+    if (!valid || index++ < offset) continue;
+    if (next.count == 6) {
+      more = true;
+      break;
+    }
+    const int row = next.count++;
+    paths[row] = folder + (folder == "/" ? "" : "/") + name;
+    snprintf(next.rows[row], sizeof(next.rows[row]), "%s%.34s", directory ? "> " : "", name);
+  }
+  dir.close();
+  if (!next.count) strcpy(next.title, offset ? "End of folder" : "Empty folder");
+  publish();
+}
+
+void handle(ui::Action action, unsigned row) {
+  using ui::Action;
+  if (action == Action::OpenFiles) {
+    folder = "/";
+    offset = 0;
+    list();
+    goPage(ui::Page::Files);
+  } else if (action == Action::FileUp) {
+    if (!selected.length()) {
+      if (folder == "/") {
+        goPage(ui::Page::Settings);
+        return;
+      }
+      folder = folder.substring(0, std::max(1, folder.lastIndexOf('/')));
+      offset = 0;
+    }
+    list();
+  } else if (action == Action::FileRefresh) {
+    list();
+  } else if (action == Action::FileNext && more && !selected.length()) {
+    offset += 6;
+    list();
+  } else if (action == Action::FilePrev && offset && !selected.length()) {
+    offset -= 6;
+    list();
+  } else if (action == Action::FileRow && row < next.count && !selected.length()) {
+    FsFile entry = SdMan.open(paths[row].c_str());
+    if (!entry) {
+      strcpy(next.title, "Cannot open item");
+      publish();
+      return;
+    }
+    if (entry.isDir()) {
+      entry.close();
+      folder = paths[row];
+      offset = 0;
+      list();
+      return;
+    }
+    selected = paths[row];
+    selectedSize = entry.fileSize();
+    entry.close();
+    next = {};
+    next.detail = true;
+    snprintf(next.title, sizeof(next.title), "%llu bytes", (unsigned long long)selectedSize);
+    for (unsigned i = 0; i < 6 && i * 30 < selected.length(); ++i) {
+      snprintf(next.rows[i], sizeof(next.rows[i]), "%.30s", selected.c_str() + i * 30);
+      ++next.count;
+    }
+    publish();
+  } else if (action == Action::FileDelete && next.detail) {
+    next.confirming = true;
+    strcpy(next.title, "Permanently delete this file?");
+    publish();
+  } else if (action == Action::FileConfirm && next.confirming && selected.length()) {
+    FsFile entry = SdMan.open(selected.c_str());
+    const bool valid = entry && !entry.isDir() && entry.fileSize() == selectedSize;
+    entry.close();
+    next.confirming = false;
+    if (valid && SdMan.remove(selected.c_str())) {
+      if (offset) offset -= 6;
+      list();
+    } else {
+      strcpy(next.title, "Delete failed. Go back and refresh.");
+      publish();
+    }
+  }
+}
+}  // namespace files
+
+void runAction(const ui::Button& b) {
+  using ui::Action;
+  const Action a = b.action;
+  if (a >= Action::OpenFiles && a <= Action::FileRefresh) {
+    files::handle(a, b.index);
+    return;
+  }
+  const ui::State s = readUi();
+  if (needsConfirm(a) && s.confirming != a) {
+    confirmUntil = millis() + 4000;
+    editUi([&](ui::State& st) { st.confirming = a; });
+    return;
+  }
+  if (s.confirming != Action::None) editUi([](ui::State& st) { st.confirming = Action::None; });
+
+  switch (a) {
+    case Action::HomeClose: editUi([](ui::State& st) { st.homeMenu = false; }); break;
+    case Action::HomeSettings: goPage(ui::Page::Settings); break;
+    case Action::HomeKeyboard: goPage(ui::Page::Combo); break;
+    case Action::HomeLayouts: goPage(ui::Page::Layouts); break;
+    case Action::HomeDevices: goPage(ui::Page::Devices); break;
+    case Action::Header:
+      if (s.dropdown != ui::Dropdown::None) {
+        editUi([](ui::State& st) { st.dropdown = ui::Dropdown::None; });
+        break;
+      }
+      if (s.page == ui::Page::Pairing) {
+        ble::stopPairing();
+        goPage(lastMode);
+        break;
+      }
+      if (s.page == ui::Page::MacroEditor) {
+        goPage(ui::Page::Macros);
+        break;
+      }
+      if (s.page == ui::Page::Lights) { goPage(beforeLights); break; }
+      goPage((s.page == ui::Page::Layouts) ? ui::Page::Settings :
+             (s.page == ui::Page::Settings || s.page == ui::Page::Devices) ? lastMode : ui::Page::Settings);
+      break;
+    case Action::Pair:
+      if (settings.bluetoothOff) break;
+      if (s.link.pairing) {
+        ble::stopPairing();
+      } else {
+        // Scanning (Bluetooth or Wi-Fi Lab) shares the radio and can make a PC's connection attempt miss.
+        lab::stopScan();
+        lab::disconnect();
+        wifilab::stop();
+        ble::startPairing();
+        goPage(ui::Page::Pairing);
+      }
+      break;
+    case Action::CloseDropdown:
+      editUi([](ui::State& st) { st.dropdown = ui::Dropdown::None; });
+      break;
+    case Action::OpenDevices:
+      editUi([](ui::State& st) {
+        st.dropdown = st.dropdown == ui::Dropdown::Device ? ui::Dropdown::None : ui::Dropdown::Device;
+        st.managingDevices = false;
+        st.forgetAddress[0] = 0;
+      });
+      break;
+    case Action::ManageDevices:
+      editUi([](ui::State& st) {
+        st.managingDevices = !st.managingDevices;
+        st.forgetAddress[0] = 0;
+      });
+      break;
+    case Action::ForgetDevice: {
+      if (b.index >= 3 || !s.link.saved[b.index][0]) break;
+      const char* address = s.link.saved[b.index];
+      if (strcmp(s.forgetAddress, address) == 0) {
+        if (!ble::forgetHost(address)) Serial.println("Failed to forget device");
+        editUi([](ui::State& st) { st.forgetAddress[0] = 0; });
+      } else {
+        editUi([&](ui::State& st) { memcpy(st.forgetAddress, address, sizeof(st.forgetAddress)); });
+      }
+      break;
+    }
+    case Action::SelectDevice:
+      if (!settings.bluetoothOff && b.index < 3) {
+        ble::selectHost(s.link.saved[b.index]);
+        goPage(lastMode);
+      }
+      break;
+    case Action::Disconnect: ble::disconnect(); break;
+    case Action::NightToggle: settings.nightMode = !settings.nightMode; changed(); break;
+    case Action::BluetoothToggle:
+      settings.bluetoothOff = !settings.bluetoothOff;
+      if (!settings.bluetoothOff) ble::resume();
+      syncRadioSettings();
+      break;
+    case Action::WifiToggle:
+      settings.wifiOff = !settings.wifiOff;
+      syncRadioSettings();
+      break;
+    case Action::GhostToggle: {
+      const bool off = !(settings.bluetoothOff && settings.wifiOff);
+      settings.bluetoothOff = settings.wifiOff = off;
+      if (!off) ble::resume();
+      syncRadioSettings();
+      break;
+    }
+    case Action::OpenLayouts:
+      if (isModePage(s.page)) {
+        editUi([](ui::State& st) {
+          st.dropdown = st.dropdown == ui::Dropdown::Layout ? ui::Dropdown::None : ui::Dropdown::Layout;
+        });
+      } else {
+        goPage(ui::Page::Layouts);
+      }
+      break;
+    case Action::LayoutCombo: goPage(ui::Page::Combo); break;
+    case Action::LayoutKeyboard: goPage(ui::Page::Keyboard); break;
+    case Action::LayoutTrackpad: goPage(ui::Page::Trackpad); break;
+    case Action::LayoutMacros: goPage(ui::Page::Macros); break;
+    case Action::CancelPair:
+      ble::stopPairing();
+      goPage(lastMode);
+      break;
+    case Action::PairMode:
+      settings.codePairing = !settings.codePairing;
+      ble::setCodePairing(settings.codePairing);
+      if (s.page == ui::Page::Pairing) ble::startPairing();
+      changed();
+      break;
+    case Action::Speed: {
+      // Tap the left half for slower, the right half for faster.
+      const int step = downX < b.x + b.w / 2 ? -1 : 1;
+      settings.speed = static_cast<uint8_t>(std::clamp(settings.speed + step, 0, ui::kDpiCount - 1));
+      changed();
+      break;
+    }
+    case Action::Accel: settings.acceleration = !settings.acceleration; changed(); break;
+    case Action::ScrollDir: settings.naturalScroll = !settings.naturalScroll; changed(); break;
+    case Action::TapClick: settings.tapToClick = !settings.tapToClick; changed(); break;
+    case Action::Computer: settings.mac = !settings.mac; changed(); break;
+    case Action::Light: goPage(ui::Page::Lights); break;
+    case Action::WarmToggle: {
+      settings.warmth = settings.warmth >= 50 ? 0 : 100;
+      changed();
+      applyLight(ui::Page::Lights);
+      break;
+    }
+    case Action::LightToggle:
+      settings.lightOn = !settings.lightOn;
+      changed();
+      applyLight(ui::Page::Lights);
+      break;
+    case Action::BrightnessDown:
+    case Action::BrightnessUp:
+    case Action::WarmthDown:
+    case Action::WarmthUp:
+    case Action::BrightnessSlider:
+    case Action::WarmthSlider:
+      editLight(b, downX, 1);
+      saveSettings();
+      break;
+    case Action::OpenTools: goPage(ui::Page::Tools); break;
+    case Action::OpenLab: goPage(ui::Page::Lab); break;
+    case Action::OpenWifi: goPage(ui::Page::WifiLab); break;
+    case Action::WifiScan:
+      if (settings.wifiOff) break;
+      wifilab::scan();
+      editUi([](ui::State& st) { st.wifiPage = 0; });
+      break;
+    case Action::WifiPrev: wifiPageStep(-1); break;
+    case Action::WifiNext: wifiPageStep(+1); break;
+    case Action::MacroTab: editUi([&](ui::State& st) { st.macroTab = b.index % macros::PAGES; }); break;
+    case Action::MacroEdit:
+      editUi([](ui::State& st) { st.editingMacros = !st.editingMacros; });
+      break;
+    case Action::Macro: {
+      const auto& defaults = macros::get(s.macroTab, b.index);
+      const uint16_t assigned = s.assignments[s.macroTab][b.index];
+      const auto chord = assigned ? macros::unpack(assigned) : settings.mac ? defaults.mac : defaults.win;
+      if (s.editingMacros) {
+        // Start from the saved script, or from the tile's current shortcut.
+        if (!script::load(s.macroTab, b.index, draft)) {
+          draft.clear();
+          draft.name[0] = 0;
+          draft.addChord(chord.usage, chord.mods);
+        }
+        editUi([&](ui::State& st) { st.macroSlot = b.index; });
+        publishDraft();
+        goPage(ui::Page::MacroEditor);
+      } else if (script::load(s.macroTab, b.index, running)) {
+        startMacro();
+      } else {
+        ble::keyTap(chord.usage, chord.mods);
+      }
+      break;
+    }
+    case Action::MacroWait: draft.addWait(500); publishDraft(); break;
+    case Action::MacroUndo: draft.undo(); publishDraft(); break;
+    case Action::MacroClear: draft.clear(); publishDraft(); break;
+    case Action::MacroSave: {
+      if (!script::save(s.macroTab, s.macroSlot, draft)) {
+        Serial.println("[macro] save failed");
+        editUi([](ui::State& st) { st.confirming = ui::Action::None; });
+        break;
+      }
+      // The SD script replaces any older single-key assignment kept in settings.
+      char key[12];
+      snprintf(key, sizeof(key), "macro%u_%u", s.macroTab, s.macroSlot);
+      prefs.putUShort(key, 0);
+      editUi([&](ui::State& st) { st.assignments[s.macroTab][s.macroSlot] = 0; });
+      goPage(ui::Page::Macros);
+      break;
+    }
+    case Action::Forget: ble::forgetAll(); break;
+    case Action::Reader: openReader(); break;
+    case Action::PowerOff: powerOff();
+
+    // Bluetooth Lab
+    case Action::LabScan: {
+      if (settings.bluetoothOff) break;
+      lab::snapshot(v);
+      if (v.scanning) {
+        lab::stopScan();
+      } else {
+        lab::scan(10);
+        editUi([](ui::State& st) { st.labPage = 0; });
+      }
+      break;
+    }
+    case Action::LabPrev: labPageStep(-1); break;
+    case Action::LabNext: labPageStep(+1); break;
+    case Action::LabDevice: {
+      lab::snapshot(v);
+      if (b.index >= v.count) break;
+      const lab::Device d = v.dev[b.index];
+      editUi([&](ui::State& st) {
+        memcpy(st.labSelAddr, d.addr, sizeof(st.labSelAddr));
+        st.labLinePage = 0;
+      });
+      goPage(ui::Page::LabDevice);
+      break;
+    }
+    case Action::LabBack: goPage(ui::Page::Lab); break;
+    case Action::LabConnect: {
+      if (settings.bluetoothOff) break;
+      lab::snapshot(v);
+      lab::Device d;
+      if (!labDevice(s.labSelAddr, d)) break;
+      if (strcmp(v.connAddr, d.addr) == 0 && (v.conn == lab::Conn::Connected || v.conn == lab::Conn::Connecting)) {
+        lab::disconnect();
+      } else if (d.connectable) {
+        editUi([](ui::State& st) { st.labLinePage = 0; });
+        lab::connect(d);
+      }
+      break;
+    }
+    case Action::LabLinesPrev: labLinesStep(-1); break;
+    case Action::LabLinesNext: labLinesStep(+1); break;
+    default: break;
+  }
+}
+
+// Map panel coordinates (native 800 x 480 landscape) into the current screen.
+inline void toLogical(uint8_t orient, uint16_t px, uint16_t py, int& x, int& y) {
+  switch (orient) {
+    case ui::INVERTED: x = py; y = 799 - static_cast<int>(px); break;
+    case ui::LANDSCAPE: x = px; y = py; break;
+    case ui::LANDSCAPE_FLIPPED: x = 799 - static_cast<int>(px); y = 479 - static_cast<int>(py); break;
+    default: x = 479 - static_cast<int>(py); y = static_cast<int>(px); break;  // portrait
+  }
+}
+
+inline bool inside(const ui::Rect& r, int x, int y) { return r.w && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
+
+void handleTouch(uint32_t now, const ui::State& s) {
+  static ui::Button heldLight{};
+  static uint32_t holdStart = 0, lightRepeat = 0;
+  static bool lightAdjusted = false;
+  const InputManager::TouchSnapshot snap = input.getTouchSnapshot();
+  int xs[InputManager::MAX_TOUCH_CONTACTS], ys[InputManager::MAX_TOUCH_CONTACTS];
+  const uint8_t count = snap.count;
+  for (uint8_t i = 0; i < count; ++i) toLogical(s.orient, snap.points[i].point.x, snap.points[i].point.y, xs[i], ys[i]);
+  if (count) lastActivity = now;
+
+  const ui::Geo g = ui::geo(s);
+  const bool pairing = ui::pairingScreen(s);
+  if (owner == Owner::None && count) {
+    // Decide at touch-down: the input area (pad / keys) or a button.
+    downX = lastX = xs[0];
+    downY = lastY = ys[0];
+    heldLight = {};
+    lightAdjusted = false;
+    if (s.page == ui::Page::Lights) {
+      heldLight = ui::hitTest(s, ui::Views{v, wv}, downX, downY);
+      holdStart = lightRepeat = now;
+    }
+    const bool editorKeys = s.page == ui::Page::MacroEditor && inside(g.kb, downX, downY);
+    owner = (!s.homeMenu && (isInputPage(s.page) || editorKeys) && !pairing && s.dropdown == ui::Dropdown::None &&
+             downY >= g.headerH) ? Owner::Body : Owner::Buttons;
+  }
+
+  if (owner == Owner::Body) {
+    // Split fingers by area, so in Combo you can type and point at once.
+    // On the Trackpad page the whole body is pad. A finger that slides off the
+    // pad stays a pad finger (it doesn't suddenly press a key).
+    Trackpad::Point pad[Trackpad::MAX_POINTS];
+    kb::Keyboard::Point keys[kb::Keyboard::MAX_POINTS];
+    uint8_t np = 0, nk = 0;
+    for (uint8_t i = 0; i < count; ++i) {
+      const int16_t x = static_cast<int16_t>(xs[i]), y = static_cast<int16_t>(ys[i]);
+      bool padFinger = s.page == ui::Page::Trackpad || inside(g.pad, x, y);
+      if (!padFinger && g.pad.w && trackpad.active()) {
+        for (uint8_t j = 0; j < lastPadCount; ++j) {
+          const int dx = x - lastPad[j].x, dy = y - lastPad[j].y;
+          if (dx * dx + dy * dy < 90 * 90) padFinger = true;
+        }
+      }
+      if (padFinger) pad[np++] = {x, y};
+      else if (inside(g.kb, x, y)) keys[nk++] = {x, y};
+    }
+    if (g.pad.w || s.page == ui::Page::Trackpad) trackpad.update(now, np, pad);
+    if (g.kb.w && keyboard.update(now, nk, keys)) syncKeyboardToUi();
+    memcpy(lastPad, pad, sizeof(Trackpad::Point) * np);
+    lastPadCount = np;
+  } else if (owner == Owner::Buttons) {
+    if (count) {
+      lastX = xs[0];
+      lastY = ys[0];
+      if (!s.homeMenu && s.page == ui::Page::Lights && now - lightRepeat >= (lightSlider(heldLight.action) ? 65U : now - holdStart >= 2000 ? 100U : now - holdStart >= 1000 ? 120U : 150U) &&
+          (lightSlider(heldLight.action) || (lightStepButton(heldLight.action) && now - holdStart >= 400 &&
+           lastX >= heldLight.x && lastX < heldLight.x + heldLight.w &&
+           lastY >= heldLight.y && lastY < heldLight.y + heldLight.h))) {
+        const uint32_t heldFor = now - holdStart;
+        editLight(heldLight, lastX, heldFor >= 2000 ? 5 : heldFor >= 1000 ? 3 : 2);
+        lightAdjusted = true;
+        lightRepeat = now;
+      }
+    } else {
+      if (lightAdjusted) {
+        saveSettings();
+        owner = Owner::None;
+        return;
+      }
+      const int dx = lastX - downX, dy = lastY - downY;
+      if (downY < g.headerH && dy > 48 && abs(dx) < dy && s.page != ui::Page::Lights) {
+        beforeLights = s.page;
+        goPage(ui::Page::Lights);
+        return;
+      }
+      if (!s.homeMenu && s.page == ui::Page::Lights && dy < -48 && abs(dx) < -dy) {
+        goPage(beforeLights);
+        return;
+      }
+      if (dx * dx + dy * dy <= TAP_SLOP * TAP_SLOP) {  // a tap, not a swipe
+        lab::snapshot(v);
+        wifilab::snapshot(wv);
+        const ui::Button b = ui::hitTest(s, ui::Views{v, wv, &fileView}, downX, downY);
+        if (b.action != ui::Action::None) runAction(b);
+      }
+    }
+  }
+  if (!count) owner = Owner::None;
+}
+
+void handleButtons(uint32_t now, const ui::State& s) {
+  // Physical page keys report as "up" (left key) and "down" (right key).
+  const bool leftDown = input.isPressed(InputManager::BTN_UP);
+  const bool rightDown = input.isPressed(InputManager::BTN_DOWN);
+  const bool leftTap = input.wasPressed(InputManager::BTN_UP), rightTap = input.wasPressed(InputManager::BTN_DOWN);
+  if (leftDown || rightDown) lastActivity = now;
+  const bool pairing = ui::pairingScreen(s);
+
+  switch (s.page) {
+    case ui::Page::Trackpad:
+    case ui::Page::Combo:
+      // Real clicky mouse buttons: left key = left button, right key = right
+      // button, held as long as you hold the key (so you can drag).
+      if (!pairing) {
+        physicalHeld = static_cast<uint8_t>((leftDown ? ble::BTN_LEFT : 0) | (rightDown ? ble::BTN_RIGHT : 0) |
+                                            (homeDragging ? ble::BTN_LEFT : 0));
+        applyHeld();
+      }
+      break;
+    case ui::Page::Keyboard:
+      if (leftTap) keyboard.tapKey(0x2A);   // Backspace
+      if (rightTap) keyboard.tapKey(0x28);  // Enter
+      break;
+    case ui::Page::Macros:
+      if (leftTap || rightTap) editUi([](ui::State& st) { st.macroTab = (st.macroTab + 1) % macros::PAGES; });
+      break;
+    case ui::Page::WifiLab:
+      if (leftTap) wifiPageStep(-1);
+      if (rightTap) wifiPageStep(+1);
+      break;
+    case ui::Page::Lab:
+      if (leftTap) labPageStep(-1);
+      if (rightTap) labPageStep(+1);
+      break;
+    case ui::Page::LabDevice:
+      if (leftTap) labLinesStep(-1);
+      if (rightTap) labLinesStep(+1);
+      break;
+    default:
+      break;
+  }
+
+  // Home opens controls. Holding it on a trackpad still supports drag lock.
+  const bool hasPad = s.page == ui::Page::Trackpad || s.page == ui::Page::Combo;
+  if (input.isHomeKeyDown()) {
+    lastActivity = now;
+    if (!homeDownSince) homeDownSince = now;
+    if (hasPad && !homeDragging && now - homeDownSince >= HOME_DRAG_MS) homeDragging = true;
+  } else if (homeDownSince) {
+    homeDownSince = 0;
+    homeDragging = false;
+  }
+  if (input.wasHomeKeyTapped() && !homeDragging) {
+    if (s.page == ui::Page::Pairing) {
+      ble::stopPairing();
+      goPage(lastMode);
+    }
+    editUi([](ui::State& st) {
+      st.dropdown = ui::Dropdown::None;
+      st.confirming = ui::Action::None;
+      st.homeMenu = !st.homeMenu;
+    });
+  }
+
+  // Power: hold to sleep. A short press does nothing, so a bump can't
+  // drop the connection mid-use.
+  if (input.isPressed(InputManager::BTN_POWER) && input.getPowerButtonHeldTime() >= POWER_HOLD_MS) powerOff();
+}
+
+uint32_t lastBatteryRead = 0, lastLinkVersion = ~0u, lastLabVersion = 0, lastLabDraw = 0;
+
+void housekeeping(uint32_t now, const ui::State& s) {
+  ble::poll(now);
+  lab::poll(now);
+  wifilab::poll(now);
+
+  const bool fingerDown = owner == Owner::Body;
+  const ble::Status link = ble::status();
+  if (s.page == ui::Page::Pairing && link.connected && !fingerDown) goPage(lastMode);
+  if (link.version != lastLinkVersion && !fingerDown) {
+    // Status changes redraw the header; hold them while a finger is down so a
+    // refresh never lands mid-gesture.
+    lastLinkVersion = link.version;
+    editUi([&](ui::State& st) { st.link = link; });
+  }
+
+  // Lab screens follow the scan / connection, at most about once a second.
+  if ((s.page == ui::Page::Lab || s.page == ui::Page::LabDevice || s.page == ui::Page::WifiLab) &&
+      now - lastLabDraw >= 1000) {
+    const uint32_t lv = lab::version() * 7919u + wifilab::version();
+    if (lv != lastLabVersion) {
+      lastLabVersion = lv;
+      lastLabDraw = now;
+      editUi([](ui::State&) {});
+    }
+  }
+
+  if (s.confirming != ui::Action::None && static_cast<int32_t>(now - confirmUntil) > 0)
+    editUi([](ui::State& st) { st.confirming = ui::Action::None; });
+
+  if (!lastBatteryRead || now - lastBatteryRead > 60000) {
+    lastBatteryRead = now;
+    uint16_t pct;
+    if (batteryMon.readPercentageChecked(pct)) {
+      ble::setBattery(static_cast<uint8_t>(pct));
+      if (static_cast<int>(pct) != s.battery) editUi([&](ui::State& st) { st.battery = pct; });
+    }
+  }
+
+  const uint32_t idleLimit = link.connected ? SLEEP_IDLE_CONNECTED_MS : SLEEP_IDLE_ALONE_MS;
+  if (!link.pairing && now - lastActivity > idleLimit) powerOff();
+}
+
+}  // namespace
+
+// Survives a crash reset (not power loss); counts back-to-back crashes for the Reader safety net.
+RTC_NOINIT_ATTR uint32_t crashBoots;
+
+void setup() {
+  BoardConfig::holdPowerRails();  // GPIO1 high: panel + SD rail on
+  Serial.begin(115200);
+
+  freeink::applyXteinkDisplayController();  // SSD1677 / UC8179 / UC8279 by batch
+  display.begin();
+  input.begin();
+
+  // If CrossInk's bootloader uses app rollback, confirm this image is healthy
+  // so the next reboot doesn't fall back to the reader.
+  esp_ota_mark_app_valid_cancel_rollback();
+
+  // No hidden key-at-boot jump to the Reader any more (it misfired after sleep and woke the Reader).
+  // Switch from Settings > Switch to Reader. Safety net only: if Tools crashes 3 times in a row,
+  // boot the Reader so a broken Tools build can never trap the device.
+  const esp_reset_reason_t reset = esp_reset_reason();
+  const bool crashed = reset == ESP_RST_PANIC || reset == ESP_RST_INT_WDT || reset == ESP_RST_TASK_WDT ||
+                       reset == ESP_RST_WDT;
+  crashBoots = crashed ? crashBoots + 1 : 0;
+  if (crashBoots >= 3) {
+    crashBoots = 0;
+    if (const esp_partition_t* reader = readerPartition()) {
+      Serial.println("[x4c] Tools crashed 3 times: starting the Reader");
+      esp_ota_set_boot_partition(reader);
+      esp_restart();
+    }
+  }
+  keepToolsAsBootApp();
+
+  ledcAttach(LIGHT_COOL, 25000, 10);
+  ledcAttach(LIGHT_WARM, 25000, 10);
+
+  canvas = new GFXcanvas1(EInkDisplay::DISPLAY_WIDTH, EInkDisplay::DISPLAY_HEIGHT);
+
+  loadSettings();
+  for (unsigned page = 0; page < macros::PAGES; ++page) {
+    for (unsigned slot = 0; slot < macros::PER_PAGE; ++slot) {
+      char key[12];
+      snprintf(key, sizeof(key), "macro%u_%u", page, slot);
+      uiState.assignments[page][slot] = prefs.getUShort(key, 0);
+    }
+  }
+  uiLock = xSemaphoreCreateMutex();
+  uiState.readerAvailable = readerPartition() != nullptr;
+  xTaskCreatePinnedToCore(uiTask, "ui", 10240, nullptr, 1, &uiTaskHandle, 0);
+  syncSettingsToUi();
+
+  ble::begin("X4 Pro Controller", settings.codePairing, !settings.bluetoothOff);
+  lastActivity = millis();
+  placeKeyboard(ui::Page::Combo);
+  applyLight(ui::Page::Combo);
+
+  Serial.printf("[x4c] X4 Pro Controller %s (%s) panel=%s reader=%s\n", X4C_FW_VERSION, kBoardTag,
+                display.getControllerName() ? display.getControllerName() : "?",
+                uiState.readerAvailable ? "yes" : "no");
+}
+
+void loop() {
+  const uint32_t now = millis();
+  input.update();
+  const ui::State s = readUi();
+  handleTouch(now, s);
+  handleButtons(now, s);
+  housekeeping(now, s);
+  playMacro(now);
+  delay(5);
+}
