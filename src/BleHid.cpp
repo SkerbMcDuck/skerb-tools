@@ -97,6 +97,9 @@ void flushMotion() {
 }
 
 volatile bool acceptConnections = true;
+// Bumps whenever the routed host can change (connect, disconnect, host switch). Macro playback binds to it so a
+// macro started for one host can never finish on another.
+volatile uint32_t linkGen = 0;
 
 void setAdvertising() {
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
@@ -125,6 +128,7 @@ class ServerCb : public NimBLEServerCallbacks {
       return;
     }
     connHandle = info.getConnHandle();
+    ++linkGen;
     bondsAtConnect = NimBLEDevice::getNumBonds();
     // No security request and no speed change here: the host starts pairing
     // itself when it reads the (encrypted) HID reports, and Windows can fail
@@ -143,6 +147,7 @@ class ServerCb : public NimBLEServerCallbacks {
   void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
     Serial.printf("[ble] disconnect reason=0x%x\n", reason);
     linkUp = false;
+    ++linkGen;
     connHandle = BLE_HS_CONN_HANDLE_NONE;
     portENTER_CRITICAL(&lock);
     st.reason = reason;
@@ -296,6 +301,8 @@ void stopPairing() {
   portEXIT_CRITICAL(&lock);
 }
 
+uint32_t linkGeneration() { return linkGen; }
+
 void resume() {
   acceptConnections = true;
   setAdvertising();
@@ -306,6 +313,7 @@ void selectHost(const char* address) {
   const Status current = status();
   if (current.connected && !strcmp(current.peer, address)) return;
   acceptConnections = true;
+  ++linkGen;
   stopPairing();
   portENTER_CRITICAL(&lock);
   strncpy(previousHost, current.peer, sizeof(previousHost) - 1);
@@ -326,6 +334,7 @@ void selectHost(const char* address) {
 
 void disconnect() {
   acceptConnections = false;
+  ++linkGen;
   switchUntil = 0;
   portENTER_CRITICAL(&lock);
   selectedHost[0] = 0;

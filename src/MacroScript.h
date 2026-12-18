@@ -51,8 +51,11 @@ struct Script {
   void undo();
 };
 
-// Text form <-> steps. parse() skips lines it does not understand.
-bool parse(const char* source, Script& out);
+// Text form <-> steps. parse() skips lines it does not understand. A line longer than any step can be
+// (a TEXT run of MAX_TEXT characters plus its keyword) is refused: parse() returns false and sets *tooLong,
+// so a script is never silently shortened.
+constexpr int MAX_LINE = MAX_TEXT + 16;
+bool parse(const char* source, Script& out, bool* tooLong = nullptr);
 size_t format(const Script& s, char* out, size_t size);
 // Short human summary for a tile, e.g. "Win+R, notepad, Enter".
 void summary(const Script& s, char* out, size_t size);
@@ -61,7 +64,10 @@ void describeStep(const Script& s, int index, char* out, size_t size);
 
 // SD card. path() gives /macros/shortcut-01.txt etc. for page 0/1, slot 0-11.
 void path(int page, int slot, char* out, size_t size);
-bool load(int page, int slot, Script& out);
+// Missing = no script for this tile (fall back to its shortcut). Error = a script exists but could not be read or
+// is damaged: callers must send nothing and say so.
+enum class Load : uint8_t { Ok, Missing, Error };
+Load load(int page, int slot, Script& out);
 bool save(int page, int slot, const Script& s);   // an empty script deletes the file
 bool exists(int page, int slot);
 

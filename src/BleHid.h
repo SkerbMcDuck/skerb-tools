@@ -69,6 +69,8 @@ void forgetAll();
 void poll(uint32_t nowMs);  // housekeeping: pairing timeout, report pacing
 
 bool connected();
+// Changes on every connect, disconnect or host switch. Compare before sending queued input.
+uint32_t linkGeneration();
 void mouseMove(int dx, int dy);  // queued and coalesced, sent at the link's pace
 void mouseScroll(int vertical, int horizontal);
 void mouseHeld(uint8_t buttons);

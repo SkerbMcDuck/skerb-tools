@@ -269,8 +269,11 @@ void loadMacroLabels() {
     for (int slot = 0; slot < macros::PER_PAGE; ++slot) {
       char* label = next.labels[page][slot];
       label[0] = 0;
-      if (script::load(page, slot, running)) {
+      const script::Load loaded = script::load(page, slot, running);
+      if (loaded == script::Load::Ok) {
         script::summary(running, label, sizeof(next.labels[0][0]));
+      } else if (loaded == script::Load::Error) {
+        snprintf(label, sizeof(next.labels[0][0]), "Card error");
       } else if (const uint16_t assigned = s.assignments[page][slot]) {
         macros::describe(assigned, label, sizeof(next.labels[0][0]));
       }
@@ -284,17 +287,26 @@ void loadMacroLabels() {
 int runStep = -1;
 uint16_t runChar = 0;
 uint32_t runAt = 0;
+uint32_t runLink = 0;  // ble::linkGeneration() when the macro started
 
 void startMacro() {
-  runStep = running.count ? 0 : -1;
+  runStep = (running.count && ble::connected()) ? 0 : -1;
   runChar = 0;
   runAt = millis();
+  runLink = ble::linkGeneration();
+}
+
+// Stops a playing macro now (host switch, disconnect, radio off): no further step is sent anywhere.
+void cancelMacro() {
+  runStep = -1;
+  runChar = 0;
 }
 
 void playMacro(uint32_t now) {
   if (runStep < 0 || static_cast<int32_t>(now - runAt) < 0) return;
-  if (runStep >= running.count || !ble::connected()) {
-    runStep = -1;
+  // Bound to the host it started on: any connect, disconnect or switch since then cancels it, even mid-WAIT.
+  if (runStep >= running.count || !ble::connected() || ble::linkGeneration() != runLink) {
+    cancelMacro();
     return;
   }
   const script::Step& st = running.steps[runStep];
@@ -772,14 +784,19 @@ void runAction(const ui::Button& b) {
     }
     case Action::SelectDevice:
       if (!settings.bluetoothOff && b.index < 3) {
+        cancelMacro();
         ble::selectHost(s.link.saved[b.index]);
         goPage(lastMode);
       }
       break;
-    case Action::Disconnect: ble::disconnect(); break;
+    case Action::Disconnect:
+      cancelMacro();
+      ble::disconnect();
+      break;
     case Action::NightToggle: settings.nightMode = !settings.nightMode; changed(); break;
     case Action::BluetoothToggle:
       settings.bluetoothOff = !settings.bluetoothOff;
+      if (settings.bluetoothOff) cancelMacro();
       if (!settings.bluetoothOff) ble::resume();
       syncRadioSettings();
       break;
@@ -790,6 +807,7 @@ void runAction(const ui::Button& b) {
     case Action::GhostToggle: {
       const bool off = !(settings.bluetoothOff && settings.wifiOff);
       settings.bluetoothOff = settings.wifiOff = off;
+      if (off) cancelMacro();
       if (!off) ble::resume();
       syncRadioSettings();
       break;
@@ -869,7 +887,7 @@ void runAction(const ui::Button& b) {
       const auto chord = assigned ? macros::unpack(assigned) : settings.mac ? defaults.mac : defaults.win;
       if (s.editingMacros) {
         // Start from the saved script, or from the tile's current shortcut.
-        if (!script::load(s.macroTab, b.index, draft)) {
+        if (script::load(s.macroTab, b.index, draft) != script::Load::Ok) {
           draft.clear();
           draft.name[0] = 0;
           draft.addChord(chord.usage, chord.mods);
@@ -877,10 +895,16 @@ void runAction(const ui::Button& b) {
         editUi([&](ui::State& st) { st.macroSlot = b.index; });
         publishDraft();
         goPage(ui::Page::MacroEditor);
-      } else if (script::load(s.macroTab, b.index, running)) {
-        startMacro();
       } else {
-        ble::keyTap(chord.usage, chord.mods);
+        switch (script::load(s.macroTab, b.index, running)) {
+          case script::Load::Ok: startMacro(); break;
+          case script::Load::Missing: ble::keyTap(chord.usage, chord.mods); break;
+          case script::Load::Error:
+            // The tile has a script we could not read: send nothing, and show it on the tile.
+            Serial.println("[macro] script unreadable, nothing sent");
+            loadMacroLabels();
+            break;
+        }
       }
       break;
     }

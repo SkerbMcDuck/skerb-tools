@@ -196,15 +196,25 @@ void Script::undo() {
   --count;
 }
 
-bool parse(const char* source, Script& out) {
+bool parse(const char* source, Script& out, bool* tooLong) {
   out.clear();
   out.name[0] = 0;
+  if (tooLong) *tooLong = false;
   const char* p = source;
-  char line[200];
+  static char line[MAX_LINE + 1];  // one parse at a time, main task only
   while (*p) {
     size_t n = 0;
     while (*p && *p != '\n') {
-      if (*p != '\r' && n + 1 < sizeof(line)) line[n++] = *p;
+      if (*p != '\r') {
+        if (n + 1 >= sizeof(line)) {
+          // Longer than any valid step: refuse rather than drop the end of the text.
+          out.clear();
+          out.name[0] = 0;
+          if (tooLong) *tooLong = true;
+          return false;
+        }
+        line[n++] = *p;
+      }
       ++p;
     }
     if (*p == '\n') ++p;
@@ -335,16 +345,18 @@ bool exists(int page, int slot) {
   return SdMan.ready() && SdMan.exists(p);
 }
 
-bool load(int page, int slot, Script& out) {
+Load load(int page, int slot, Script& out) {
   out.clear();
   out.name[0] = 0;
-  if (!SdMan.ready() && !SdMan.begin()) return false;
+  if (!SdMan.ready() && !SdMan.begin()) return Load::Error;
   char p[40];
   path(page, slot, p, sizeof(p));
-  if (!SdMan.exists(p)) return false;
+  if (!SdMan.exists(p)) return Load::Missing;
   static char buffer[2048];  // one script at a time, main task only
-  if (!SdMan.readFileToBuffer(p, buffer, sizeof(buffer))) return false;
-  return parse(buffer, out) || out.name[0];
+  if (!SdMan.readFileToBuffer(p, buffer, sizeof(buffer))) return Load::Error;
+  bool tooLong = false;
+  if (parse(buffer, out, &tooLong) || (!tooLong && out.name[0])) return Load::Ok;
+  return Load::Error;
 }
 
 bool save(int page, int slot, const Script& s) {
@@ -354,12 +366,15 @@ bool save(int page, int slot, const Script& s) {
   if (!s.count) return !SdMan.exists(p) || SdMan.remove(p);
   if (!SdMan.ensureDirectoryExists("/macros")) return false;
   static char buffer[2048];
-  format(s, buffer, sizeof(buffer));
+  if (format(s, buffer, sizeof(buffer)) + 1 >= sizeof(buffer)) return false;  // would not fit: refuse, do not cut
+  // Prove the saved text reads back as the same script before writing it.
+  static Script check;
+  if (!parse(buffer, check) || check.count != s.count || check.textUsed != s.textUsed) return false;
   return SdMan.writeFile(p, String(buffer));
 }
 #else
 bool exists(int, int) { return false; }
-bool load(int, int, Script&) { return false; }
+Load load(int, int, Script&) { return Load::Missing; }
 bool save(int, int, const Script&) { return false; }
 #endif
 
