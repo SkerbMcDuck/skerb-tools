@@ -1,6 +1,6 @@
 #pragma once
-// Screens, drawn in the Skerb Reader look: white header with a Bungee title
-// and an underline, Inter text, square buttons with stepped "pixel" corners,
+// Screens in Skerb Style v1: Skerb Rune text, thin 1 px dividers, left-aligned
+// list rows without boxes, stepped "pixel" corners kept for physical-style keys,
 // and the Skerb eyeball. Portrait (480 x 800) or landscape (800 x 480).
 
 #include <cstdint>
@@ -13,7 +13,7 @@ class GFXcanvas1;
 
 namespace ui {
 
-enum class Page : uint8_t { Trackpad, Keyboard, Combo, Macros, Settings, Layouts, Lights, Devices, Pairing, Files, MacroEditor, Tools, Lab, LabDevice, WifiLab, Asleep };
+enum class Page : uint8_t { Trackpad, Keyboard, Combo, Macros, Settings, Layouts, Lights, Devices, Pairing, Files, MacroEditor, Tools, Lab, LabDevice, WifiLab, Asleep, Wireless, Update };
 enum class Dropdown : uint8_t { None, Layout, Device };
 enum Orient : uint8_t { PORTRAIT = 0, LANDSCAPE = 1, LANDSCAPE_FLIPPED = 2, INVERTED = 3 };
 
@@ -30,6 +30,9 @@ enum class Action : uint8_t {
   OpenLab, OpenWifi, WifiScan, WifiPrev, WifiNext, MacroTab, Macro,
   MacroEdit, MacroWait, MacroUndo, MacroClear, MacroSave,
   LabScan, LabPrev, LabNext, LabDevice, LabBack, LabConnect, LabLinesPrev, LabLinesNext,
+  HomeMacros, HomeWireless, HomeTransfer,
+  // SD card update (installs a Reader .bin into the other app slot). Keep these together: main.cpp routes the range.
+  OpenUpdate, UpdateRow, UpdateBack, UpdateRefresh, UpdateInstall, UpdateConfirm,
 };
 
 struct State {
@@ -100,6 +103,8 @@ struct FileView {
   char rows[6][44]{};
   uint8_t count = 0;
   bool detail = false, confirming = false;
+  bool ready = false;       // SD update: the picked file is a Reader image that fits
+  bool installing = false;  // SD update: writing, no buttons
 };
 // Macro tile labels and the editor's script text (owned by the main task, copied for drawing).
 struct MacroView {

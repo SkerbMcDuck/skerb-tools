@@ -79,7 +79,7 @@ void uiTask(void*) {
     xSemaphoreTake(uiLock, portMAX_DELAY);
     const ui::State s = uiState;
     const uint32_t gen = uiStateGen;
-    if (s.page == ui::Page::Files && gen != drawnGen) drawnFiles = fileView;
+    if ((s.page == ui::Page::Files || s.page == ui::Page::Update) && gen != drawnGen) drawnFiles = fileView;
     if ((s.page == ui::Page::Macros || s.page == ui::Page::MacroEditor) && gen != drawnGen) drawnMacros = macroView;
     xSemaphoreGive(uiLock);
     if (gen == drawnGen) continue;
@@ -703,11 +703,228 @@ void handle(ui::Action action, unsigned row) {
 }
 }  // namespace files
 
+// ------------------------------------------------------ SD card update --
+// Settings > SD card update: install (or repair) the Skerb Reader from a .bin at the
+// card's root. It only ever writes the OTHER app slot, the one the Reader lives in;
+// Tools can't overwrite itself while running, and nothing here touches the bootloader
+// or the partition table. Tools stays the boot app until the new Reader is fully
+// written and verified, so a failed or interrupted install leaves Tools working and
+// you can try again. Tools itself still updates from the Reader (/firmware/tools.bin).
+namespace update {
+String paths[6], selected;
+ui::FileView next;
+char name[256];
+uint8_t buffer[4096];  // static: one flash sector per write, no heap churn
+
+void publish() {
+  editUi([](ui::State&) { fileView = next; });
+}
+
+bool endsWithBin(const char* n) {
+  const size_t len = strlen(n);
+  return len > 4 && strcasecmp(n + len - 4, ".bin") == 0;
+}
+
+void list() {
+  selected = "";
+  next = {};
+  strcpy(next.title, "Pick a Reader .bin from the card");
+  if (!SdMan.begin()) {
+    strcpy(next.title, "Card unavailable. Tap Refresh.");
+    publish();
+    return;
+  }
+  FsFile dir = SdMan.open("/");
+  FsFile entry;
+  while (dir && next.count < 6 && entry.openNext(&dir, O_RDONLY)) {
+    const bool valid = !entry.isDir() && entry.getName(name, sizeof(name)) && name[0] != '.' && endsWithBin(name);
+    entry.close();
+    if (!valid) continue;
+    const int row = next.count++;
+    paths[row] = String("/") + name;
+    snprintf(next.rows[row], sizeof(next.rows[row]), "%.40s", name);
+  }
+  dir.close();
+  if (!next.count) strcpy(next.title, "No .bin files at the card's root");
+  publish();
+}
+
+// Same check the Reader uses (skerb_image::matches): an ESP image whose bytes contain
+// the Reader's product string. Catches swapped files, not forged ones.
+bool isReaderImage(FsFile& f) {
+  // The id is stored XOR-scrambled: if this file held the plain string, the Reader's own
+  // check would mistake Tools for a Reader image and refuse /firmware/tools.bin.
+  static const uint8_t scrambled[] = {0x19, 0x28, 0x35, 0x29, 0x29, 0x13, 0x34, 0x31, 0x7A, 0x02, 0x6E, 0x7A, 0x0A, 0x28, 0x35};
+  constexpr size_t idLen = sizeof(scrambled);
+  char id[idLen];
+  for (size_t i = 0; i < idLen; ++i) id[i] = static_cast<char>(scrambled[i] ^ 0x5A);
+  if (!f.seekSet(0)) return false;
+  uint8_t magic = 0;
+  if (f.read(&magic, 1) != 1 || magic != 0xE9) return false;
+  f.seekSet(0);
+  size_t carry = 0;
+  for (;;) {
+    const int got = f.read(buffer + carry, sizeof(buffer) - carry);
+    if (got <= 0) return false;
+    const uint8_t* end = buffer + carry + got;
+    if (std::search(static_cast<const uint8_t*>(buffer), end, reinterpret_cast<const uint8_t*>(id), reinterpret_cast<const uint8_t*>(id) + idLen) != end)
+      return true;
+    carry = std::min<size_t>(idLen - 1, carry + got);
+    memmove(buffer, end - carry, carry);
+  }
+}
+
+void pick(unsigned row) {
+  if (row >= next.count) return;
+  const esp_partition_t* target = esp_ota_get_next_update_partition(nullptr);
+  FsFile f = SdMan.open(paths[row].c_str());
+  if (!f || f.isDir()) {
+    f.close();
+    strcpy(next.title, "Cannot open that file");
+    publish();
+    return;
+  }
+  const uint64_t size = f.fileSize();
+  const bool reader = isReaderImage(f);
+  f.close();
+  ui::FileView view;
+  view.detail = true;
+  snprintf(view.rows[0], sizeof(view.rows[0]), "%.40s", next.rows[row]);
+  snprintf(view.rows[1], sizeof(view.rows[1]), "%.2f MB", size / 1048576.0);
+  view.count = 2;
+  if (!target || size > target->size) {
+    strcpy(view.title, "Too big for the Reader slot");
+  } else if (!reader) {
+    strcpy(view.title, "Not a Skerb Reader file");
+    strcpy(view.rows[2], "Only Reader files install here.");
+    view.count = 3;
+  } else {
+    strcpy(view.title, "Skerb Reader file. Install it?");
+    strcpy(view.rows[2], "Replaces the Reader. Books stay.");
+    view.count = 3;
+    view.ready = true;
+    selected = paths[row];
+  }
+  next = view;
+  publish();
+}
+
+void status(const char* title, const char* line = nullptr) {
+  next = {};
+  next.installing = true;
+  snprintf(next.title, sizeof(next.title), "%s", title);
+  if (line) {
+    snprintf(next.rows[0], sizeof(next.rows[0]), "%s", line);
+    next.count = 1;
+  }
+  publish();
+}
+
+void fail(const char* why, esp_ota_handle_t handle, bool begun) {
+  if (begun) esp_ota_abort(handle);
+  Serial.printf("[x4c] SD update failed: %s\n", why);
+  next = {};
+  next.detail = true;
+  snprintf(next.title, sizeof(next.title), "Install failed: %s", why);
+  strcpy(next.rows[0], "Tools still works. Try again,");
+  strcpy(next.rows[1], "or use another .bin.");
+  next.count = 2;
+  selected = "";
+  // The Reader slot may be half written now: hide Switch to Reader until a good install.
+  editUi([](ui::State& st) { st.readerAvailable = readerPartition() != nullptr; });
+  publish();
+}
+
+void install() {
+  const esp_partition_t* target = esp_ota_get_next_update_partition(nullptr);
+  esp_ota_handle_t handle = 0;
+  if (!target || !selected.length()) return fail("no Reader slot", handle, false);
+  FsFile f = SdMan.open(selected.c_str());
+  if (!f || f.isDir() || !isReaderImage(f) || !f.seekSet(0)) {
+    f.close();
+    return fail("file changed", handle, false);
+  }
+  const uint64_t size = f.fileSize();
+  // Radios share the flash cache; stop the scanners so writing doesn't stall them mid-scan.
+  lab::stopScan();
+  wifilab::stop();
+  status("Installing Reader...", "0%  Keep the device on.");
+  // Sequential writes erase sector by sector as we go, so there's no long blocking erase.
+  if (esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) {
+    f.close();
+    return fail("could not open slot", handle, false);
+  }
+  uint64_t written = 0;
+  int shown = 0;
+  while (written < size) {
+    const int got = f.read(buffer, sizeof(buffer));
+    if (got <= 0) {
+      f.close();
+      return fail("card read error", handle, true);
+    }
+    if (esp_ota_write(handle, buffer, got) != ESP_OK) {
+      f.close();
+      return fail("flash write error", handle, true);
+    }
+    written += got;
+    const int pct = static_cast<int>(written * 100 / size);
+    if (pct >= shown + 10) {
+      shown = pct - pct % 10;
+      char line[40];
+      snprintf(line, sizeof(line), "%d%%  Keep the device on.", shown);
+      status("Installing Reader...", line);
+    }
+    if ((written & 0xFFFF) == 0) delay(1);  // let the idle task run
+  }
+  f.close();
+  // esp_ota_end checks the whole image (headers, checksum, SHA-256) before it counts as installed.
+  if (esp_ota_end(handle) != ESP_OK) return fail("image check failed", handle, false);
+  if (SdMan.ready() && !SdMan.shutdown()) Serial.println("[x4c] card did not close cleanly");
+  if (esp_ota_set_boot_partition(target) != ESP_OK) return fail("could not select Reader", handle, false);
+  status("Reader installed.", "Starting the Reader...");
+  for (int i = 0; i < 300 && (!uiIdle || readUi().page != ui::Page::Update); ++i) delay(10);
+  delay(1500);
+  for (int i = 0; i < 300 && !uiIdle; ++i) delay(10);
+  vTaskSuspend(uiTaskHandle);
+  esp_restart();
+}
+
+void handle(ui::Action action, unsigned row) {
+  using ui::Action;
+  switch (action) {
+    case Action::OpenUpdate:
+      list();
+      goPage(ui::Page::Update);
+      break;
+    case Action::UpdateRefresh: list(); break;
+    case Action::UpdateBack:
+      if (next.detail) list();
+      else goPage(ui::Page::Settings);
+      break;
+    case Action::UpdateRow: pick(row); break;
+    case Action::UpdateInstall:
+      if (!next.ready) break;
+      next.confirming = true;
+      strcpy(next.title, "Tap again to install");
+      publish();
+      break;
+    case Action::UpdateConfirm:
+      if (next.ready && next.confirming) install();
+      break;
+    default: break;
+  }
+}
+}  // namespace update
+
 void runAction(const ui::Button& b) {
   using ui::Action;
   const Action a = b.action;
   if (a >= Action::OpenFiles && a <= Action::FileRefresh) {
     files::handle(a, b.index);
+    return;
+  }
+  if (a >= Action::OpenUpdate && a <= Action::UpdateConfirm) {
+    update::handle(a, b.index);
     return;
   }
   const ui::State s = readUi();
@@ -721,7 +938,10 @@ void runAction(const ui::Button& b) {
   switch (a) {
     case Action::HomeClose: editUi([](ui::State& st) { st.homeMenu = false; }); break;
     case Action::HomeSettings: goPage(ui::Page::Settings); break;
-    case Action::HomeKeyboard: goPage(ui::Page::Combo); break;
+    case Action::HomeKeyboard: goPage(isInputPage(lastMode) ? lastMode : ui::Page::Combo); break;
+    case Action::HomeMacros: goPage(ui::Page::Macros); break;
+    case Action::HomeWireless: goPage(ui::Page::Wireless); break;
+    case Action::HomeTransfer: break;  // not built yet: the cell says so
     case Action::HomeLayouts: goPage(ui::Page::Layouts); break;
     case Action::HomeDevices: goPage(ui::Page::Devices); break;
     case Action::Header:
