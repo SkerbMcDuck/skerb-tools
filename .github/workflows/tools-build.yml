@@ -21,7 +21,7 @@ jobs:
       - name: Build Tools firmware
         run: |
           unzip -q x4pro-controller-build-source.zip
-          cp src/* x4pro-controller/src/
+          cp -r src/. x4pro-controller/src/
           cd x4pro-controller
           pio run -j2 -e x4pro
           cp .pio/build/x4pro/firmware.bin ../tools.bin
