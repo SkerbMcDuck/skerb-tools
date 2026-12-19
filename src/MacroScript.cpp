@@ -200,19 +200,21 @@ bool parse(const char* source, Script& out, bool* tooLong) {
   out.clear();
   out.name[0] = 0;
   if (tooLong) *tooLong = false;
+  // Any step that does not fit (line, text budget or step count) refuses the WHOLE script, so a
+  // partly-kept macro can never run with its end missing.
+  const auto refuse = [&]() {
+    out.clear();
+    out.name[0] = 0;
+    if (tooLong) *tooLong = true;
+    return false;
+  };
   const char* p = source;
   static char line[MAX_LINE + 1];  // one parse at a time, main task only
   while (*p) {
     size_t n = 0;
     while (*p && *p != '\n') {
       if (*p != '\r') {
-        if (n + 1 >= sizeof(line)) {
-          // Longer than any valid step: refuse rather than drop the end of the text.
-          out.clear();
-          out.name[0] = 0;
-          if (tooLong) *tooLong = true;
-          return false;
-        }
+        if (n + 1 >= sizeof(line)) return refuse();  // longer than any valid step
         line[n++] = *p;
       }
       ++p;
@@ -225,17 +227,21 @@ bool parse(const char* source, Script& out, bool* tooLong) {
     char* arg = s;
     while (*arg && *arg != ' ' && *arg != '\t') ++arg;
     if (*arg) *arg++ = 0;
-    // TEXT keeps its spaces exactly (only the one separator space is dropped).
     if (same(s, "TEXT")) {
       // Its own step, spaces kept exactly (only the one separator space is dropped).
-      if (out.count >= MAX_STEPS) continue;
+      size_t typeable = 0;
+      for (const char* c = arg; *c; ++c) {
+        uint8_t u = 0, m = 0;
+        if (kb::asciiToHid(*c, u, m)) ++typeable;
+      }
+      if (!typeable) continue;
+      if (out.count >= MAX_STEPS || out.textUsed + typeable > MAX_TEXT) return refuse();
       const uint16_t start = out.textUsed;
-      for (const char* c = arg; *c && out.textUsed < MAX_TEXT; ++c) {
+      for (const char* c = arg; *c; ++c) {
         uint8_t u = 0, m = 0;
         if (kb::asciiToHid(*c, u, m)) out.text[out.textUsed++] = *c;
       }
-      if (out.textUsed > start)
-        out.steps[out.count++] = {Op::Text, 0, 0, 0, 0, start, static_cast<uint16_t>(out.textUsed - start)};
+      out.steps[out.count++] = {Op::Text, 0, 0, 0, 0, start, static_cast<uint16_t>(out.textUsed - start)};
       continue;
     }
     while (*arg == ' ' || *arg == '\t') ++arg;
@@ -245,25 +251,34 @@ bool parse(const char* source, Script& out, bool* tooLong) {
       snprintf(out.name, sizeof(out.name), "%s", arg);
     } else if (same(s, "KEY")) {
       uint8_t usage = 0, mods = 0;
-      if (parseCombo(arg, usage, mods)) out.addChord(usage, mods);
+      if (parseCombo(arg, usage, mods) && !out.addChord(usage, mods)) return refuse();
     } else if (same(s, "WAIT") || same(s, "DELAY")) {
       const int ms = atoi(arg);
-      if (ms > 0 && out.count < MAX_STEPS) out.steps[out.count++] = {Op::Wait, 0, 0, static_cast<int16_t>(ms > 30000 ? 30000 : ms), 0, 0, 0};
+      if (ms > 0) {
+        if (out.count >= MAX_STEPS) return refuse();
+        out.steps[out.count++] = {Op::Wait, 0, 0, static_cast<int16_t>(ms > 30000 ? 30000 : ms), 0, 0, 0};
+      }
     } else if (same(s, "MEDIA")) {
       for (const auto& m : kMedia)
-        if (same(arg, m.name)) out.addMedia(kMediaUsage[m.usage]);
+        if (same(arg, m.name) && !out.addMedia(kMediaUsage[m.usage])) return refuse();
     } else if (same(s, "CLICK")) {
       uint8_t mask = 0x01;
       for (const auto& b : kButtons)
         if (same(arg, b.name)) mask = b.usage;
-      if (out.count < MAX_STEPS) out.steps[out.count++] = {Op::Click, 0, mask, 0, 0, 0, 0};
+      if (out.count >= MAX_STEPS) return refuse();
+      out.steps[out.count++] = {Op::Click, 0, mask, 0, 0, 0, 0};
     } else if (same(s, "MOVE")) {
       int dx = 0, dy = 0;
-      if (sscanf(arg, "%d %d", &dx, &dy) == 2 && out.count < MAX_STEPS)
+      if (sscanf(arg, "%d %d", &dx, &dy) == 2) {
+        if (out.count >= MAX_STEPS) return refuse();
         out.steps[out.count++] = {Op::Move, 0, 0, static_cast<int16_t>(dx), static_cast<int16_t>(dy), 0, 0};
+      }
     } else if (same(s, "SCROLL")) {
       const int v = atoi(arg);
-      if (v && out.count < MAX_STEPS) out.steps[out.count++] = {Op::Scroll, 0, 0, static_cast<int16_t>(v), 0, 0, 0};
+      if (v) {
+        if (out.count >= MAX_STEPS) return refuse();
+        out.steps[out.count++] = {Op::Scroll, 0, 0, static_cast<int16_t>(v), 0, 0, 0};
+      }
     }
   }
   return out.count > 0;
@@ -353,7 +368,10 @@ Load load(int page, int slot, Script& out) {
   path(page, slot, p, sizeof(p));
   if (!SdMan.exists(p)) return Load::Missing;
   static char buffer[2048];  // one script at a time, main task only
-  if (!SdMan.readFileToBuffer(p, buffer, sizeof(buffer))) return Load::Error;
+  const size_t read = SdMan.readFileToBuffer(p, buffer, sizeof(buffer));
+  if (!read) return Load::Error;
+  // A file that fills the buffer may have been cut off; save() never writes one that large, so refuse it.
+  if (read >= sizeof(buffer) - 1) return Load::Error;
   bool tooLong = false;
   if (parse(buffer, out, &tooLong) || (!tooLong && out.name[0])) return Load::Ok;
   return Load::Error;

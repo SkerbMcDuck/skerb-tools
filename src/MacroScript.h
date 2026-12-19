@@ -51,9 +51,9 @@ struct Script {
   void undo();
 };
 
-// Text form <-> steps. parse() skips lines it does not understand. A line longer than any step can be
-// (a TEXT run of MAX_TEXT characters plus its keyword) is refused: parse() returns false and sets *tooLong,
-// so a script is never silently shortened.
+// Text form <-> steps. parse() skips lines it does not understand. Anything that does not fit (a line
+// longer than any step, text past MAX_TEXT in total, more than MAX_STEPS steps) refuses the whole script:
+// parse() returns false and sets *tooLong, so a script is never silently shortened or partly played.
 constexpr int MAX_LINE = MAX_TEXT + 16;
 bool parse(const char* source, Script& out, bool* tooLong = nullptr);
 size_t format(const Script& s, char* out, size_t size);
