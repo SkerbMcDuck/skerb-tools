@@ -67,6 +67,40 @@ uint8_t rotationFor(uint8_t orient) { return orient == ui::INVERTED ? 1 : orient
 ui::FileView fileView, drawnFiles;
 ui::MacroView macroView, drawnMacros;  // macro tile labels + editor text, see publishDraft()
 void keepToolsAsBootApp();
+
+// One 1-bit pass of the sleep picture into the canvas: a pixel is set where `set` says so for its grey level.
+template <typename F>
+void drawSleepPass(F&& set) {
+  for (int y = 0; y < canvas->height(); ++y)
+    for (int x = 0; x < canvas->width(); ++x) canvas->drawPixel(x, y, set(ui::sleepArtLevel(x, y)) ? 1 : 0);
+}
+
+// Shows the sleep picture in 4 greys, the same way the Reader shows its sleep pictures. False if this panel can't, with
+// nothing drawn yet. The canvas must already have the page's rotation.
+bool showSleepArtInGrey() {
+  using freeink::GrayscaleMode;
+  const auto has = [](GrayscaleMode m) { return display.grayscaleCapabilities(m).supported(); };
+  const bool direct = has(GrayscaleMode::Direct);
+  const bool absolute = direct || has(GrayscaleMode::Absolute);
+  if (!absolute && !has(GrayscaleMode::Overlay)) return false;
+
+  // Direct draws everything from the two grey passes; the others start from a black and white base.
+  drawSleepPass([direct](uint8_t level) { return direct || level == 3; });
+  display.setFramebuffer(canvas->getBuffer());
+  const GrayscaleMode mode =
+      direct ? GrayscaleMode::Direct : absolute ? GrayscaleMode::Absolute : GrayscaleMode::Overlay;
+  if (!display.displayGrayscaleBase(mode, EInkDisplay::HALF_REFRESH)) return false;
+
+  // Full planes carry every pixel (GrayscaleCapabilities.h); overlay masks mark only the two greys.
+  drawSleepPass([absolute](uint8_t level) { return absolute ? (level & 1) != 0 : level == 1; });
+  display.copyGrayscaleLsbBuffers(canvas->getBuffer());
+  drawSleepPass([absolute](uint8_t level) { return absolute ? level >= 2 : level == 1 || level == 2; });
+  display.copyGrayscaleMsbBuffers(canvas->getBuffer());
+  display.setFramebuffer(canvas->getBuffer());  // the driver finds the last pass here, as in the Reader
+  display.displayGrayBuffer(true);
+  return true;
+}
+
 void uiTask(void*) {
   uint32_t drawnGen = 0;
   ui::Page drawnPage = ui::Page::Asleep;
@@ -85,9 +119,16 @@ void uiTask(void*) {
     lab::snapshot(labView);
     wifilab::snapshot(wifiView);
     canvas->setRotation(rotationFor(s.orient));
-    ui::render(*canvas, s, ui::Views{labView, wifiView, &drawnFiles, &drawnMacros});
-    // The sleep sigil is white on black as drawn, never flipped by dark mode.
+    // The sleep picture is shown as drawn, never flipped by dark mode.
     display.setInverted(s.nightMode && s.page != ui::Page::Asleep);
+    if (s.page == ui::Page::Asleep && showSleepArtInGrey()) {
+      drawnGen = gen;
+      drawnPage = s.page;
+      uiDrawnGen = gen;
+      uiIdle = true;
+      continue;
+    }
+    ui::render(*canvas, s, ui::Views{labView, wifiView, &drawnFiles, &drawnMacros});
     display.setFramebuffer(canvas->getBuffer());
     // Page changes get a cleaner refresh; small status updates use the fast
     // one, with a periodic cleaner pass to clear e-ink ghosting.
@@ -117,10 +158,10 @@ uint32_t editUi(F&& change) {
   return gen;
 }
 
-// Block until the panel shows at least generation `gen` (or 5 s pass).
-void waitDrawn(uint32_t gen) {
+// Block until the panel shows at least generation `gen` (or `timeoutMs` pass).
+void waitDrawn(uint32_t gen, uint32_t timeoutMs = 5000) {
   const uint32_t start = millis();
-  while (static_cast<int32_t>(uiDrawnGen - gen) < 0 && millis() - start < 5000) delay(20);
+  while (static_cast<int32_t>(uiDrawnGen - gen) < 0 && millis() - start < timeoutMs) delay(20);
 }
 
 ui::State readUi() {
@@ -431,8 +472,8 @@ void syncSettingsToUi() {
   keepToolsAsBootApp();
   if (SdMan.ready()) SdMan.shutdown();
   applyLight(ui::Page::Asleep);
-  // Draw the sleep sigil (it stays visible: e-ink holds it unpowered).
-  waitDrawn(editUi([](ui::State& s) { s.page = ui::Page::Asleep; }));
+  // Draw the dormant relic (it stays visible: e-ink holds it unpowered). Greys take longer than a normal page.
+  waitDrawn(editUi([](ui::State& s) { s.page = ui::Page::Asleep; }), 12000);
   vTaskSuspend(uiTaskHandle);
   display.deepSleep();
   if (!input.prepareForDeepSleep()) Serial.println("[x4c] touch sleep prep failed");

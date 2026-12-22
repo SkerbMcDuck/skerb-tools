@@ -125,5 +125,6 @@ struct Views {
 int layout(const State& s, const Views& v, Button* out);  // max 24
 Button hitTest(const State& s, const Views& v, int x, int y);
 void render(GFXcanvas1& c, const State& s, const Views& v);  // white = 1, black = 0
+uint8_t sleepArtLevel(int x, int y);  // the 480 x 800 sleep picture: 0 black .. 3 white
 
 }  // namespace ui

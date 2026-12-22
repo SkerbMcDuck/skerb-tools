@@ -12,6 +12,7 @@
 #include "fonts/RuneBold22.h"
 #include "fonts/RuneBold44.h"
 #include "fonts/SkerbEye.h"
+#include "fonts/SkerbieRelic.h"
 #include "fonts/SkerbieTools.h"
 
 namespace ui {
@@ -1030,9 +1031,9 @@ static void renderPage(GFXcanvas1& c, const State& s, const Views& views) {
   const Geo g = geo(s);
 
   if (s.page == Page::Asleep) {
-    // The Reader's powered-down sigil, white on black. The art is portrait, and Tools always sleeps in portrait.
-    c.fillScreen(INK);
-    art(c, skerbie::Sigil, (g.w - skerbie::Sigil.w) / 2, (g.h - skerbie::Sigil.h) / 2, PAPER);
+    // The dormant relic in plain black and white. main.cpp shows it in 4 greys where the panel can.
+    for (int y = 0; y < g.h; ++y)
+      for (int x = 0; x < g.w; ++x) c.drawPixel(x, y, sleepArtLevel(x, y) >= 2 ? PAPER : INK);
     return;
   }
   if (pairingScreen(s)) {
@@ -1171,6 +1172,13 @@ static void renderHome(GFXcanvas1& c, const State& s) {
     art(c, a, k.x + 18, k.y + (k.h - a.h) / 2, ink);
     textAt(c, &RuneBold22, label, k.x + 18 + a.w + 18, k.y + k.h / 2, ink, -1);
   }
+}
+
+uint8_t sleepArtLevel(int x, int y) {
+  if (x < 0 || y < 0 || x >= skerbie::kRelicW || y >= skerbie::kRelicH) return 0;
+  const int i = y * (skerbie::kRelicW / 8) + (x >> 3);
+  const uint8_t bit = 0x80 >> (x & 7);
+  return (skerbie::kRelicHigh[i] & bit ? 2 : 0) + (skerbie::kRelicLow[i] & bit ? 1 : 0);
 }
 
 void render(GFXcanvas1& c, const State& s, const Views& views) {
