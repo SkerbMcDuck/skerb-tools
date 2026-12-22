@@ -12,6 +12,7 @@
 #include "fonts/RuneBold22.h"
 #include "fonts/RuneBold44.h"
 #include "fonts/SkerbEye.h"
+#include "fonts/SkerbieTools.h"
 
 namespace ui {
 namespace {
@@ -58,9 +59,36 @@ bool pairingScreen(const State& s) {
   return s.page == Page::Pairing;
 }
 
-int labRowsPerPage(const State& s) { return land(s) ? 3 : 5; }
-int labLinesPerPage(const State& s) { return land(s) ? 4 : 12; }
-int wifiRowsPerPage(const State& s) { return land(s) ? 3 : 5; }
+int labRowsPerPage(const State& s) { return land(s) ? 3 : 6; }
+int labLinesPerPage(const State& s) { return land(s) ? 8 : 17; }
+int wifiRowsPerPage(const State& s) { return labRowsPerPage(s); }
+
+// Labs and Wireless share these: the tab row, the line under it, and the bar along the bottom with Back on the left.
+constexpr int kTabH = 62, kStatusH = 40, kBarH = 72;
+static int barTop(const Geo& g) { return g.h - kBarH; }
+
+static int bottomBar(const Geo& g, const Action* actions, int count, Button* out) {
+  for (int i = 0; i < count; ++i)
+    out[i] = {static_cast<int16_t>(g.w * i / count), static_cast<int16_t>(barTop(g)), static_cast<int16_t>(g.w / count),
+              kBarH, actions[i], 0};
+  return count;
+}
+
+// The selected device / network, or -1 once it is no longer in the list.
+static int selectedDevice(const State& s, const lab::View& lv) {
+  for (int i = 0; i < lv.count; ++i)
+    if (strcmp(lv.dev[i].addr, s.labSelAddr) == 0) return i;
+  return -1;
+}
+static int selectedNet(const State& s, const wifilab::View& wv) {
+  for (int i = 0; i < wv.count; ++i)
+    if (strcmp(wv.nets[i].bssid, s.wifiSelBssid) == 0) return i;
+  return -1;
+}
+
+// Details pages: three facts, then the buttons.
+constexpr int kFactH = 54;
+static int detailButtonsTop(const Geo& g) { return g.headerH + 8 + 3 * kFactH + 14; }
 
 // ---------------------------------------------------------------- layout --
 int layout(const State& s, const Views& views, Button* out) {
@@ -159,9 +187,19 @@ int layout(const State& s, const Views& views, Button* out) {
     }
     case Page::Wireless: {
       const Action rows[] = {Action::BluetoothToggle, Action::WifiToggle, Action::GhostToggle};
-      constexpr int height = 72;
+      const int height = land(s) ? 54 : 72;
       for (int i = 0; i < 3; ++i)
-        out[n++] = {SIDE, static_cast<int16_t>(top + i * height), static_cast<int16_t>(g.w - 2 * SIDE), height, rows[i], 0};
+        out[n++] = {SIDE, static_cast<int16_t>(top + i * height), static_cast<int16_t>(g.w - 2 * SIDE),
+                    static_cast<int16_t>(height), rows[i], 0};
+      // Both Labs, side by side.
+      const int y = top + 3 * height + 14, width = (g.w - 2 * SIDE - 12) / 2;
+      const int tileH = land(s) ? barTop(g) - y - 10 : 160;
+      out[n++] = {SIDE, static_cast<int16_t>(y), static_cast<int16_t>(width), static_cast<int16_t>(tileH),
+                  Action::OpenLab, 0};
+      out[n++] = {static_cast<int16_t>(SIDE + width + 12), static_cast<int16_t>(y), static_cast<int16_t>(width),
+                  static_cast<int16_t>(tileH), Action::OpenWifi, 0};
+      constexpr Action bar[] = {Action::LabBack};
+      n += bottomBar(g, bar, 1, out + n);
       break;
     }
     case Page::Devices: {
@@ -214,14 +252,6 @@ int layout(const State& s, const Views& views, Button* out) {
       }
       break;
     }
-    case Page::Tools: {
-      const int h = (g.h - top - 10 - 12) / 2;
-      out[n++] = {SIDE, static_cast<int16_t>(top), static_cast<int16_t>(g.w - 2 * SIDE), static_cast<int16_t>(h),
-                  Action::OpenLab, 0};
-      out[n++] = {SIDE, static_cast<int16_t>(top + h + 12), static_cast<int16_t>(g.w - 2 * SIDE),
-                  static_cast<int16_t>(h), Action::OpenWifi, 0};
-      break;
-    }
     case Page::MacroEditor: {
       // Script lines on top, then Wait / Undo / Clear / Save, then the keyboard to record keys with.
       constexpr int gap = 8;
@@ -249,42 +279,47 @@ int layout(const State& s, const Views& views, Button* out) {
                     static_cast<int16_t>(tw), static_cast<int16_t>(th), Action::Macro, static_cast<uint8_t>(i)};
       break;
     }
+    case Page::Lab:
     case Page::WifiLab: {
-      const int barH = 62, w3 = (g.w - 2 * SIDE - 2 * 10) / 4;
-      out[n++] = {SIDE, static_cast<int16_t>(top), static_cast<int16_t>(w3 * 2), barH, Action::WifiScan, 0};
-      out[n++] = {static_cast<int16_t>(SIDE + w3 * 2 + 10), static_cast<int16_t>(top), static_cast<int16_t>(w3), barH,
-                  Action::WifiPrev, 0};
-      out[n++] = {static_cast<int16_t>(SIDE + w3 * 3 + 20), static_cast<int16_t>(top), static_cast<int16_t>(w3), barH,
-                  Action::WifiNext, 0};
-      break;  // the network rows are information only
-    }
-    case Page::Lab: {
-      // Top bar: Scan/Stop, previous page, next page.
-      const int barH = 62, w3 = (g.w - 2 * SIDE - 2 * 10) / 4;
-      out[n++] = {SIDE, static_cast<int16_t>(top), static_cast<int16_t>(w3 * 2), barH, Action::LabScan, 0};
-      out[n++] = {static_cast<int16_t>(SIDE + w3 * 2 + 10), static_cast<int16_t>(top), static_cast<int16_t>(w3), barH,
-                  Action::LabPrev, 0};
-      out[n++] = {static_cast<int16_t>(SIDE + w3 * 3 + 20), static_cast<int16_t>(top), static_cast<int16_t>(w3), barH,
-                  Action::LabNext, 0};
-      const int per = labRowsPerPage(s), first = s.labPage * per;
-      const int listTop = top + barH + 40, rowGap = 6;  // room for the status line
-      const int rowH = (g.h - listTop - 10 - (per - 1) * rowGap) / per;
-      for (int i = 0; i < per && first + i < lv.count; ++i)
-        out[n++] = {SIDE, static_cast<int16_t>(listTop + i * (rowH + rowGap)), static_cast<int16_t>(g.w - 2 * SIDE),
-                    static_cast<int16_t>(rowH), Action::LabDevice, static_cast<uint8_t>(first + i)};
+      const bool bt = s.page == Page::Lab;
+      const int16_t half = static_cast<int16_t>(g.w / 2);
+      out[n++] = {0, static_cast<int16_t>(g.headerH), half, kTabH, Action::OpenLab, 0};
+      out[n++] = {half, static_cast<int16_t>(g.headerH), half, kTabH, Action::OpenWifi, 0};
+      constexpr Action btBar[] = {Action::LabBack, Action::LabScan, Action::LabPrev, Action::LabNext};
+      constexpr Action wifiBar[] = {Action::LabBack, Action::WifiScan, Action::WifiPrev, Action::WifiNext};
+      n += bottomBar(g, bt ? btBar : wifiBar, 4, out + n);
+      if (bt ? s.bluetoothOff : s.wifiOff) {
+        // The radio is off: one button turns it on and starts looking.
+        out[n++] = {SIDE, static_cast<int16_t>(g.h / 2), static_cast<int16_t>(g.w - 2 * SIDE), 70,
+                    bt ? Action::BluetoothToggle : Action::WifiToggle, 0};
+        break;
+      }
+      const int per = labRowsPerPage(s), first = (bt ? s.labPage : s.wifiPage) * per;
+      const int count = bt ? lv.count : views.wifi.count;
+      const int listTop = g.headerH + kTabH + kStatusH;
+      const int rowH = (barTop(g) - listTop) / per;
+      for (int i = 0; i < per && first + i < count; ++i)
+        out[n++] = {0, static_cast<int16_t>(listTop + i * rowH), static_cast<int16_t>(g.w), static_cast<int16_t>(rowH),
+                    bt ? Action::LabDevice : Action::WifiNet, static_cast<uint8_t>(first + i)};
       break;
     }
-    case Page::LabDevice: {
-      // Connect/Disconnect and Back, then line-page arrows above the services list.
-      const int barH = 62, half = (g.w - 2 * SIDE - 10) / 2;
-      const int y = land(s) ? top + 92 : top + 150;
-      out[n++] = {SIDE, static_cast<int16_t>(y), static_cast<int16_t>(half), barH, Action::LabConnect, 0};
-      out[n++] = {static_cast<int16_t>(SIDE + half + 10), static_cast<int16_t>(y), static_cast<int16_t>(half), barH,
-                  Action::LabBack, 0};
-      const int ay = g.h - 62;
-      out[n++] = {SIDE, static_cast<int16_t>(ay), static_cast<int16_t>(half), 54, Action::LabLinesPrev, 0};
-      out[n++] = {static_cast<int16_t>(SIDE + half + 10), static_cast<int16_t>(ay), static_cast<int16_t>(half), 54,
-                  Action::LabLinesNext, 0};
+    case Page::LabDevice:
+    case Page::WifiNet: {
+      const bool bt = s.page == Page::LabDevice;
+      const int sel = bt ? selectedDevice(s, lv) : selectedNet(s, views.wifi);
+      const bool paged = bt && s.labTech && lv.lineCount > labLinesPerPage(s);
+      constexpr Action bar[] = {Action::LabBack, Action::LabLinesPrev, Action::LabLinesNext};
+      n += bottomBar(g, bar, paged ? 3 : 1, out + n);
+      if (sel < 0 || s.labTech) break;
+      const int16_t y = static_cast<int16_t>(detailButtonsTop(g)), width = static_cast<int16_t>(g.w - 2 * SIDE);
+      if (land(s)) {
+        const int16_t half = static_cast<int16_t>((width - 12) / 2);
+        if (bt && lv.dev[sel].connectable) out[n++] = {SIDE, y, half, 60, Action::LabConnect, 0};
+        out[n++] = {static_cast<int16_t>(SIDE + half + 12), y, half, 60, Action::LabTech, 0};
+        break;
+      }
+      if (bt && lv.dev[sel].connectable) out[n++] = {SIDE, y, width, 72, Action::LabConnect, 0};
+      out[n++] = {SIDE, static_cast<int16_t>(barTop(g) - 72 - 16), width, 72, Action::LabTech, 0};
       break;
     }
     default:
@@ -293,20 +328,29 @@ int layout(const State& s, const Views& views, Button* out) {
   return n;
 }
 
-// Home navigation (Skerb Tools v1): two columns, four rows, in the approved order, then
-// Switch to Reader across the bottom so the way back is always one screen away.
-constexpr Action kHomeGrid[8] = {Action::HomeKeyboard, Action::HomeLayouts, Action::HomeMacros,   Action::OpenFiles,
-                                 Action::HomeTransfer, Action::HomeWireless, Action::OpenTools, Action::HomeSettings};
+// Tools Home: six tiles with Skerbie art, then the two ways out that must always be in sight (Skerb's standing rule):
+// SD card update and Switch to Reader.
+constexpr Action kHomeTiles[6] = {Action::HomeKeyboard, Action::HomeLayouts,  Action::HomeMacros,
+                                  Action::HomeWireless, Action::HomeSettings, Action::OpenFiles};
 
 static int homeButtons(const State& s, Button* b) {
   const Geo g = geo(s);
-  const int rows = 5;  // 4 grid rows + the Reader row
-  const int cellH = (g.h - g.headerH) / rows, cellW = g.w / 2;
+  const bool L = land(s);
+  const int cols = L ? 3 : 2, rows = 6 / cols, gap = 10;
+  const int rowH = L ? 58 : 76;  // the full-width rows at the bottom
+  const int bottomH = L ? rowH + gap : 2 * (rowH + gap);
+  const int top = g.headerH + gap;
+  const int cellW = (g.w - 2 * SIDE - (cols - 1) * gap) / cols;
+  const int cellH = (g.h - top - bottomH - rows * gap) / rows;
   int n = 0;
-  for (int i = 0; i < 8; ++i)
-    b[n++] = {int16_t((i % 2) * cellW), int16_t(g.headerH + (i / 2) * cellH), int16_t(cellW), int16_t(cellH), kHomeGrid[i], 0};
+  for (int i = 0; i < 6; ++i)
+    b[n++] = {int16_t(SIDE + (i % cols) * (cellW + gap)), int16_t(top + (i / cols) * (cellH + gap)), int16_t(cellW),
+              int16_t(cellH), kHomeTiles[i], 0};
+  const int y = g.h - bottomH, full = g.w - 2 * SIDE, half = (full - gap) / 2;
+  b[n++] = {SIDE, int16_t(y), int16_t(L && s.readerAvailable ? half : full), int16_t(rowH), Action::OpenUpdate, 0};
   if (s.readerAvailable)
-    b[n++] = {0, int16_t(g.headerH + 4 * cellH), int16_t(g.w), int16_t(g.h - g.headerH - 4 * cellH), Action::Reader, 0};
+    b[n++] = {int16_t(L ? SIDE + half + gap : SIDE), int16_t(L ? y : y + rowH + gap), int16_t(L ? half : full),
+              int16_t(rowH), Action::Reader, 0};
   return n;
 }
 
@@ -364,6 +408,30 @@ void eye(GFXcanvas1& c, int cx, int cy) {
   c.drawBitmap(cx - kSkerbEyeSize / 2, cy - kSkerbEyeSize / 2, kSkerbEye, kSkerbEyeSize, kSkerbEyeSize, INK);
 }
 
+void art(GFXcanvas1& c, const skerbie::Art& a, int x, int y, uint16_t k = INK) { c.drawBitmap(x, y, a.bits, a.w, a.h, k); }
+
+// A pixel-corner tile: art over a label.
+void artTile(GFXcanvas1& c, const Button& b, const skerbie::Art& a, const char* label) {
+  pixelButton(c, b, false);
+  const int top = b.y + (b.h - a.h - 34) / 2;
+  art(c, a, b.x + (b.w - a.w) / 2, top);
+  centered(c, &RuneBold22, label, b.x + b.w / 2, top + a.h + 24);
+}
+
+// Cuts `text` (in place) until it fits `width`, ending in "..".
+void fitText(GFXcanvas1& c, const GFXfont* f, char* text, int width) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  c.setFont(f);
+  for (size_t len = strlen(text); len > 3; --len) {
+    c.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+    if (w <= width) return;
+    text[len - 3] = '.';
+    text[len - 2] = '.';
+    text[len - 1] = 0;
+  }
+}
+
 void batteryIcon(GFXcanvas1& c, int x, int y, int pct) {
   c.drawRect(x, y, 36, 18, INK);
   c.drawRect(x + 1, y + 1, 34, 16, INK);
@@ -397,17 +465,17 @@ const char* title(Page p) {
     case Page::Combo: return "COMBO";
     case Page::Macros: return "MACROS";
     case Page::MacroEditor: return "EDIT MACRO";
-    case Page::Tools: return "LABS";
     case Page::Wireless: return "WIRELESS";
     case Page::Update: return "SD CARD UPDATE";
-    case Page::WifiLab: return "WI-FI LAB";
     case Page::Settings: return "SETTINGS";
     case Page::Layouts: return "LAYOUTS";
     case Page::Lights: return "DISPLAY";
     case Page::Files: return "SD CARD";
     case Page::Devices: return "DEVICES";
-    case Page::Lab: return "BLUETOOTH LAB";
+    case Page::Lab:
+    case Page::WifiLab: return "LABS";
     case Page::LabDevice: return "DEVICE";
+    case Page::WifiNet: return "NETWORK";
     default: return "";
   }
 }
@@ -562,7 +630,6 @@ void drawKeyboard(GFXcanvas1& c, const State& s, const Rect& r) {
 }
 
 const char* settingLabel(const State& s, Action a, char* buf, size_t n) {
-  static const char* lights[] = {"Off", "Low", "High"};
   static const char* screens[] = {"Portrait", "Landscape", "Landscape 180", "Inverted"};
   const bool confirm = s.confirming == a;
   switch (a) {
@@ -571,7 +638,6 @@ const char* settingLabel(const State& s, Action a, char* buf, size_t n) {
     case Action::HomeKeyboard: return "Keyboard";
     case Action::HomeLayouts: return "Controllers";
     case Action::HomeMacros: return "Macros";
-    case Action::HomeTransfer: return "File transfer";
     case Action::HomeWireless: return "Wireless";
     case Action::HomeSettings: return "Settings";
     case Action::OpenUpdate: return "SD card update";
@@ -617,7 +683,6 @@ const char* settingLabel(const State& s, Action a, char* buf, size_t n) {
     case Action::WarmthSlider:
       snprintf(buf, n, "Warmth %u%%", static_cast<unsigned>(s.warmth));
       return buf;
-    case Action::OpenTools: return "Labs";
     case Action::Forget:
       if (confirm) return "Tap again to forget all";
       snprintf(buf, n, "Forget devices (%u)", static_cast<unsigned>(s.link.bonds));
@@ -628,9 +693,9 @@ const char* settingLabel(const State& s, Action a, char* buf, size_t n) {
   }
 }
 
-// List pages (Settings, Devices, Layouts, Wireless): left-aligned rows split by thin
+// List pages (Settings, Devices, Layouts): left-aligned rows split by thin
 // dividers, no boxes. A row waiting for a second tap turns solid.
-bool listPage(Page p) { return p == Page::Settings || p == Page::Devices || p == Page::Layouts || p == Page::Wireless; }
+bool listPage(Page p) { return p == Page::Settings || p == Page::Devices || p == Page::Layouts; }
 void listRow(GFXcanvas1& c, const Button& b, bool solid) {
   if (solid) c.fillRect(b.x, b.y, b.w, b.h - 1, INK);
   c.drawFastHLine(b.x, b.y + b.h - 1, b.w, INK);
@@ -684,64 +749,93 @@ void drawSettings(GFXcanvas1& c, const State& s, const Button* b, int n) {
   }
 }
 
-void drawLab(GFXcanvas1& c, const State& s, const lab::View& lv, const Button* b, int n, const Geo& g) {
-  const int per = labRowsPerPage(s);
-  const int pages = lv.count ? (lv.count + per - 1) / per : 1;
-  char buf[64];
+// Enhanced Open networks encrypt traffic but take no password.
+bool needsPassword(const wifilab::Net& net) { return !net.open && strcmp(net.security, "Enh. Open") != 0; }
+
+// The bar along the bottom: equal cells split by thin rules, Back on the left.
+void drawBar(GFXcanvas1& c, const Button* b, int n, const Geo& g, bool scanning) {
+  const int top = barTop(g);
+  c.fillRect(0, top, g.w, 2, INK);
   for (int i = 1; i < n; ++i) {
     const Button& k = b[i];
+    if (k.y != top) continue;
+    if (k.x) c.drawFastVLine(k.x, top, kBarH, INK);
+    const int cx = k.x + k.w / 2, cy = k.y + k.h / 2;
     switch (k.action) {
-      case Action::LabScan:
-        pixelButton(c, k, lv.scanning);
-        centered(c, &RuneBold22, lv.scanning ? "Scanning... (stop)" : "Scan", k.x + k.w / 2, k.y + k.h / 2,
-                 lv.scanning ? PAPER : INK);
-        break;
+      case Action::LabBack: centered(c, &RuneBold22, "Back", cx, cy); break;
+      case Action::LabScan: centered(c, &RuneBold22, scanning ? "Stop" : "Scan", cx, cy); break;
+      case Action::WifiScan: centered(c, &RuneBold22, scanning ? "..." : "Scan", cx, cy); break;
       case Action::LabPrev:
-      case Action::LabNext: {
-        pixelButton(c, k, false);
-        const int cx = k.x + k.w / 2, cy = k.y + k.h / 2;
-        keyIcon(c, cx, cy, k.action == Action::LabPrev ? kb::Icon::Left : kb::Icon::Right, INK);
-        break;
-      }
-      case Action::LabDevice: {
-        const lab::Device& d = lv.dev[k.index];
-        pixelButton(c, k, false);
-        const int x = k.x + 14;
-        const int y = k.y + k.h / 2;
-        textAt(c, &RuneBold22, d.name, x, y - 26, INK, -1);
-        snprintf(buf, sizeof(buf), "Signal: %s (%d dBm)", signalLabel(d.rssi), d.rssi);
-        textAt(c, &Rune22, buf, x, y, INK, -1);
-        textAt(c, &Rune22, d.connectable ? "Accepts connection requests" : "Broadcast only",
-               x, y + 26, INK, -1);
-        if (land(s)) {
-          snprintf(buf, sizeof(buf), "Address: %s", d.addr);
-          textAt(c, &Rune22, buf, k.x + 360, y, INK, -1);
-        }
-        signalBars(c, k.x + k.w - 46, y + 12, d.rssi, INK);
-        break;
-      }
+      case Action::WifiPrev:
+      case Action::LabLinesPrev: keyIcon(c, cx, cy, kb::Icon::Left, INK); break;
+      case Action::LabNext:
+      case Action::WifiNext:
+      case Action::LabLinesNext: keyIcon(c, cx, cy, kb::Icon::Right, INK); break;
       default: break;
     }
   }
-  // Footer line: status and page number.
-  snprintf(buf, sizeof(buf), "%s   page %d/%d", lv.status[0] ? lv.status : "Tap Scan to look around", s.labPage + 1,
-           pages);
-  textAt(c, &Rune22, buf, g.w / 2, g.headerH + 12 + 62 + 20, INK, 0);
-  if (lv.count == 0 && !lv.scanning)
-    centered(c, &Rune22, "Bluetooth LE only: classic-only gear won't show.", g.w / 2, g.h / 2 + 40);
 }
 
+// Labs, either tab: short rows, strongest first, the whole row opens its details.
+void drawLabs(GFXcanvas1& c, const State& s, const Views& views, const Button* b, int n, const Geo& g) {
+  const lab::View& lv = views.bt;
+  const wifilab::View& wv = views.wifi;
+  const bool bt = s.page == Page::Lab;
+  const bool scanning = bt ? lv.scanning : wv.scanning;
+  const int count = bt ? lv.count : wv.count;
+  char buf[72];
+  for (int i = 1; i < n; ++i) {
+    const Button& k = b[i];
+    const int cx = k.x + k.w / 2, cy = k.y + k.h / 2;
+    if (k.action == Action::OpenLab || k.action == Action::OpenWifi) {
+      const bool on = (k.action == Action::OpenLab) == bt;
+      if (on) c.fillRect(k.x, k.y, k.w, k.h, INK);
+      centered(c, &RuneBold22, k.action == Action::OpenLab ? "Bluetooth" : "Wi-Fi", cx, cy, on ? PAPER : INK);
+      c.drawFastHLine(k.x, k.y + k.h - 1, k.w, INK);
+    } else if (k.action == Action::BluetoothToggle || k.action == Action::WifiToggle) {
+      centered(c, &Rune22, bt ? "Bluetooth is off." : "Wi-Fi is off.", g.w / 2, k.y - 36);
+      pixelButton(c, k, false);
+      centered(c, &RuneBold22, bt ? "Turn on Bluetooth" : "Turn on Wi-Fi", cx, cy);
+    } else if (k.action == Action::LabDevice || k.action == Action::WifiNet) {
+      const int rssi = bt ? lv.dev[k.index].rssi : wv.nets[k.index].rssi;
+      const char* can = bt ? (lv.dev[k.index].connectable ? "can connect" : "broadcast only")
+                           : (needsPassword(wv.nets[k.index]) ? "password" : "open");
+      snprintf(buf, sizeof(buf), "%s", bt ? lv.dev[k.index].name : wv.nets[k.index].ssid);
+      fitText(c, &RuneBold22, buf, k.w - 2 * SIDE - 50);
+      textAt(c, &RuneBold22, buf, SIDE, cy - 15, INK, -1);
+      snprintf(buf, sizeof(buf), "%s, %s", signalLabel(rssi), can);
+      textAt(c, &Rune22, buf, SIDE, cy + 15, INK, -1);
+      signalBars(c, k.w - SIDE - 30, cy + 11, rssi, INK);
+      c.drawFastHLine(0, k.y + k.h - 1, g.w, INK);
+    }
+  }
+  drawBar(c, b, n, g, scanning);
+  if (bt ? s.bluetoothOff : s.wifiOff) return;
+  const int per = labRowsPerPage(s), pages = count ? (count + per - 1) / per : 1;
+  const int y = g.headerH + kTabH + kStatusH / 2;
+  const char* status = bt ? lv.status : wv.status;
+  if (scanning) snprintf(buf, sizeof(buf), count ? "Scanning... %d so far" : "Scanning...", count);
+  else if (count) snprintf(buf, sizeof(buf), "%d found, strongest first", count);
+  else snprintf(buf, sizeof(buf), "%s", status[0] ? status : "Tap Scan to look around");
+  textAt(c, &Rune22, buf, SIDE, y, INK, -1);
+  snprintf(buf, sizeof(buf), "%d of %d", (bt ? s.labPage : s.wifiPage) + 1, pages);
+  textAt(c, &Rune22, buf, g.w - SIDE, y, INK, 1);
+  c.drawFastHLine(0, g.headerH + kTabH + kStatusH - 1, g.w, INK);
+}
+
+void fact(GFXcanvas1& c, const Geo& g, int row, const char* label, const char* value) {
+  const int y = g.headerH + 8 + row * kFactH;
+  textAt(c, &Rune22, label, SIDE, y + kFactH / 2, INK, -1);
+  textAt(c, &Rune22, value, g.w - SIDE, y + kFactH / 2, INK, 1);
+  c.drawFastHLine(SIDE, y + kFactH - 1, g.w - 2 * SIDE, INK);
+}
+
+// One Bluetooth device: plain facts first; codes and letters only behind "Technical details".
 void drawLabDevice(GFXcanvas1& c, const State& s, const lab::View& lv, const Button* b, int n, const Geo& g) {
-  int sel = -1;
-  for (int i = 0; i < lv.count; ++i)
-    if (strcmp(lv.dev[i].addr, s.labSelAddr) == 0) sel = i;
+  drawBar(c, b, n, g, false);
+  const int sel = selectedDevice(s, lv);
   if (sel < 0) {
-    centered(c, &Rune22, "That device is gone. Back to the list:", g.w / 2, g.headerH + 60);
-    for (int i = 1; i < n; ++i)
-      if (b[i].action == Action::LabBack) {
-        pixelButton(c, b[i], false);
-        centered(c, &RuneBold22, "Back to list", b[i].x + b[i].w / 2, b[i].y + b[i].h / 2);
-      }
+    centered(c, &Rune22, "It is no longer in the list.", g.w / 2, g.h / 2);
     return;
   }
   const lab::Device& d = lv.dev[sel];
@@ -749,61 +843,128 @@ void drawLabDevice(GFXcanvas1& c, const State& s, const lab::View& lv, const But
   const bool connected = here && lv.conn == lab::Conn::Connected;
   const bool connecting = here && lv.conn == lab::Conn::Connecting;
   char buf[64];
-  const int top = g.headerH + 12;
 
-  textAt(c, &RuneBold22, d.name, SIDE, top + 18, INK, -1);
-  const int signal = connected ? lv.connRssi : d.rssi;
-  snprintf(buf, sizeof(buf), "Device address: %s", d.addr);
-  textAt(c, &Rune22, buf, SIDE, top + 52, INK, -1);
-  snprintf(buf, sizeof(buf), "Signal: %s (%d dBm)", signalLabel(signal), signal);
-  textAt(c, &Rune22, buf, land(s) ? 425 : SIDE, top + (land(s) ? 52 : 82), INK, -1);
-  if (!land(s)) {
-    const char* status = d.connectable ? "Accepts connection requests" : "Broadcast only";
-    textAt(c, &Rune22, here && lv.status[0] ? lv.status : status, SIDE, top + 113, INK, -1);
+  if (s.labTech) {
+    int y = g.headerH + 26;
+    if (!connected) {
+      snprintf(buf, sizeof(buf), "%d dBm (closer to 0 is stronger)", d.rssi);
+      fact(c, g, 0, "Signal", buf);
+      fact(c, g, 1, "Address", d.addr);
+      fact(c, g, 2, "Address type", d.addrType == 0 ? "Public" : "Random");
+      centered(c, &Rune22, d.connectable ? "Connect first to list its services." : "It only broadcasts.", g.w / 2,
+               g.headerH + 8 + 3 * kFactH + 44);
+      return;
+    }
+    // Services and characteristics (R read, W write, w write-no-reply, N notify, I indicate).
+    textAt(c, &Rune22, "R read   W write   w write, no reply", SIDE, y, INK, -1);
+    textAt(c, &Rune22, "N updates   I confirmed updates", SIDE, y + 26, INK, -1);
+    y += 64;
+    const int per = labLinesPerPage(s), first = s.labLinePage * per;
+    for (int i = 0; i < per && first + i < lv.lineCount; ++i) {
+      const lab::Line& ln = lv.lines[first + i];
+      textAt(c, ln.service ? &RuneBold22 : &Rune22, ln.text, ln.service ? SIDE : SIDE + 24, y + i * 32, INK, -1);
+    }
+    if (!lv.lineCount) centered(c, &Rune22, "No services found.", g.w / 2, y + 30);
+    return;
   }
 
+  const int signal = connected ? lv.connRssi : d.rssi;
+  snprintf(buf, sizeof(buf), "%s (%d dBm)", signalLabel(signal), signal);
+  fact(c, g, 0, "Signal", buf);
+  fact(c, g, 1, "Can connect", d.connectable ? "Yes" : "No, it only broadcasts");
+  fact(c, g, 2, "Address", d.addr);
+  int y = detailButtonsTop(g);
   for (int i = 1; i < n; ++i) {
     const Button& k = b[i];
     const int cx = k.x + k.w / 2, cy = k.y + k.h / 2;
-    switch (k.action) {
-      case Action::LabConnect:
-        pixelButton(c, k, connected);
-        centered(c, &RuneBold22, connected ? "Disconnect" : (connecting ? "Connecting..." : "Connect"), cx, cy,
-                 connected ? PAPER : INK);
-        break;
-      case Action::LabBack:
-        pixelButton(c, k, false);
-        centered(c, &RuneBold22, "Back to list", cx, cy);
-        break;
-      case Action::LabLinesPrev:
-      case Action::LabLinesNext:
-        if (!connected || lv.lineCount <= labLinesPerPage(s)) break;
-        pixelButton(c, k, false);
-        keyIcon(c, cx, cy, k.action == Action::LabLinesPrev ? kb::Icon::Up : kb::Icon::Down, INK);
-        break;
-      default: break;
+    if (k.action == Action::LabConnect) {
+      pixelButton(c, k, connected);
+      centered(c, &RuneBold22, connected ? "Disconnect" : connecting ? "Connecting..." : "Connect and look inside", cx, cy,
+               connected ? PAPER : INK);
+      y = k.y + k.h + 14;
+    } else if (k.action == Action::LabTech) {
+      pixelButton(c, k, false);
+      centered(c, &RuneBold22, "Technical details", cx, cy);
     }
   }
-
-  // Services and characteristics (R read, W write, w write-no-reply, N notify, I indicate).
-  int listTop = b[1].y + b[1].h + 8;
+  if (!d.connectable) return;
+  if (land(s)) y = detailButtonsTop(g) + 70;
+  textAt(c, &RuneBold22, "What it offers", SIDE, y + 14, INK, -1);
+  y += 48;
   if (!connected) {
-    centered(c, &Rune22, "Closer to 0 dBm means a stronger signal.", g.w / 2, listTop + 26);
-    centered(c, &Rune22, connecting ? "Connecting..." : d.connectable ? "Connect to see available features." :
-             "This device is only broadcasting.", g.w / 2, listTop + 58);
+    const bool failed = here && lv.conn == lab::Conn::Failed;
+    textAt(c, &Rune22, failed ? "It did not let us connect. Try again." : "Shown here after you connect,", SIDE, y, INK, -1);
+    if (!failed) textAt(c, &Rune22, "in plain names like Battery.", SIDE, y + 30, INK, -1);
     return;
   }
-  textAt(c, &Rune22, "R read   W write   w write without reply", SIDE, listTop + 11, INK, -1);
-  textAt(c, &Rune22, "N updates   I updates with confirmation", SIDE, listTop + 34, INK, -1);
-  listTop += 48;
-  const int per = labLinesPerPage(s), first = s.labLinePage * per;
-  for (int i = 0; i < per && first + i < lv.lineCount; ++i) {
-    const lab::Line& ln = lv.lines[first + i];
-    textAt(c, ln.service ? &RuneBold22 : &Rune22, ln.text, ln.service ? SIDE : SIDE + 24, listTop + 14 + i * 30, INK, -1);
+  // Named services only, two columns; numbers without a name are counted.
+  const int bottom = land(s) ? barTop(g) : barTop(g) - 72 - 16;
+  const int rows = (bottom - y - 20) / 30;
+  int shown = 0, unnamed = 0;
+  for (int i = 0; i < lv.lineCount; ++i) {
+    if (!lv.lines[i].service) continue;
+    const char* space = strchr(lv.lines[i].text, ' ');
+    const bool custom = strstr(lv.lines[i].text, "(custom)") != nullptr;
+    if (!space || custom || shown >= 2 * rows) {
+      ++unnamed;
+      continue;
+    }
+    snprintf(buf, sizeof(buf), "%s", space + 1);
+    fitText(c, &Rune22, buf, g.w / 2 - SIDE - 10);
+    textAt(c, &Rune22, buf, shown % 2 ? g.w / 2 + 5 : SIDE, y + (shown / 2) * 30, INK, -1);
+    ++shown;
   }
-  if (lv.lineCount == 0) centered(c, &Rune22, "No services found.", g.w / 2, listTop + 40);
+  if (unnamed || !shown) {
+    if (!lv.lineCount) snprintf(buf, sizeof(buf), "Nothing it wants to share.");
+    else snprintf(buf, sizeof(buf), shown ? "and %d more" : "%d private services", unnamed);
+    textAt(c, &Rune22, buf, SIDE, y + ((shown + 1) / 2) * 30, INK, -1);
+  }
 }
 
+// One Wi-Fi network. Information only: Tools never joins a network.
+void drawWifiNet(GFXcanvas1& c, const State& s, const wifilab::View& wv, const Button* b, int n, const Geo& g) {
+  drawBar(c, b, n, g, false);
+  const int sel = selectedNet(s, wv);
+  if (sel < 0) {
+    centered(c, &Rune22, "It is no longer in the list.", g.w / 2, g.h / 2);
+    return;
+  }
+  const wifilab::Net& net = wv.nets[sel];
+  char buf[48];
+  if (s.labTech) {
+    fact(c, g, 0, "Security", net.security);
+    snprintf(buf, sizeof(buf), "%u (2.4 GHz)", net.channel);
+    fact(c, g, 1, "Channel", buf);
+    fact(c, g, 2, "Access point", net.bssid);
+    return;
+  }
+  snprintf(buf, sizeof(buf), "%s (%d dBm)", signalLabel(net.rssi), net.rssi);
+  fact(c, g, 0, "Signal", buf);
+  fact(c, g, 1, "Password", needsPassword(net) ? "Needed" : "Not needed, it is open");
+  const bool weak = strncmp(net.security, "WEP", 3) == 0 || strcmp(net.security, "WPA (old)") == 0;
+  fact(c, g, 2, "Encrypted", net.open ? "No, anyone can listen in" : weak ? "Weakly, old method" : "Yes");
+  for (int i = 1; i < n; ++i) {
+    if (b[i].action != Action::LabTech) continue;
+    pixelButton(c, b[i], false);
+    centered(c, &RuneBold22, "Technical details", b[i].x + b[i].w / 2, b[i].y + b[i].h / 2);
+  }
+}
+
+// Wireless: the radio switches as rows, then both Labs as tiles.
+void drawWireless(GFXcanvas1& c, const State& s, const Button* b, int n, const Geo& g) {
+  char buf[48];
+  for (int i = 1; i < n; ++i) {
+    if (b[i].action == Action::OpenLab) {
+      artTile(c, b[i], skerbie::Bluetooth, "Bluetooth Lab");
+    } else if (b[i].action == Action::OpenWifi) {
+      artTile(c, b[i], skerbie::Wifi, "Wi-Fi Lab");
+    } else if (b[i].action != Action::LabBack) {
+      listRow(c, b[i], false);
+      textAt(c, &Rune22, settingLabel(s, b[i].action, buf, sizeof(buf)), b[i].x + 6, b[i].y + b[i].h / 2, INK, -1);
+    }
+  }
+  drawBar(c, b, n, g, false);
+}
 
 // The script being recorded: the last lines that fit, above the buttons.
 void drawMacroDraft(GFXcanvas1& c, const MacroView* m, const Geo& g) {
@@ -835,16 +996,6 @@ void drawMacroDraft(GFXcanvas1& c, const MacroView* m, const Geo& g) {
   }
 }
 
-void drawTools(GFXcanvas1& c, const Button* b, int n) {
-  for (int i = 1; i < n; ++i) {
-    pixelButton(c, b[i], false);
-    const int cx = b[i].x + b[i].w / 2, cy = b[i].y + b[i].h / 2;
-    const bool bt = b[i].action == Action::OpenLab;
-    centered(c, &RuneBold44, bt ? "BLUETOOTH LAB" : "WI-FI LAB", cx, cy - 22);
-    centered(c, &Rune22, bt ? "Nearby devices, signal, services" : "Nearby networks, signal, security", cx, cy + 22);
-  }
-}
-
 void drawMacros(GFXcanvas1& c, const State& s, const Button* b, int n, const Geo& g, const MacroView* labels) {
   for (int i = 1; i < n; ++i) {
     const Button& k = b[i];
@@ -860,64 +1011,13 @@ void drawMacros(GFXcanvas1& c, const State& s, const Button* b, int n, const Geo
       pixelButton(c, k, s.editingMacros);
       const char* label = labels ? labels->labels[s.macroTab % 2][k.index % 12] : "";
       if (!label[0]) label = macros::get(s.macroTab, k.index).label;
-      // Long script summaries are cut to the tile, ending in "..".
       char fit[24];
       snprintf(fit, sizeof(fit), "%s", label);
-      int16_t x1, y1;
-      uint16_t tw, th;
-      c.setFont(&Rune22);
-      for (size_t len = strlen(fit); len > 3; --len) {
-        c.getTextBounds(fit, 0, 0, &x1, &y1, &tw, &th);
-        if (tw <= k.w - 12) break;
-        fit[len - 3] = '.';
-        fit[len - 2] = '.';
-        fit[len - 1] = 0;
-      }
+      fitText(c, &Rune22, fit, k.w - 12);  // long script summaries are cut to the tile
       centered(c, &Rune22, fit, cx, cy, s.editingMacros ? PAPER : INK);
     }
   }
   (void)g;
-}
-
-void drawWifi(GFXcanvas1& c, const State& s, const wifilab::View& wv, const Button* b, int n, const Geo& g) {
-  const int per = wifiRowsPerPage(s);
-  const int pages = wv.count ? (wv.count + per - 1) / per : 1;
-  for (int i = 1; i < n; ++i) {
-    const Button& k = b[i];
-    const int cx = k.x + k.w / 2, cy = k.y + k.h / 2;
-    if (k.action == Action::WifiScan) {
-      pixelButton(c, k, wv.scanning);
-      centered(c, &RuneBold22, wv.scanning ? "Scanning..." : "Scan", cx, cy, wv.scanning ? PAPER : INK);
-    } else {
-      pixelButton(c, k, false);
-      keyIcon(c, cx, cy, k.action == Action::WifiPrev ? kb::Icon::Left : kb::Icon::Right, INK);
-    }
-  }
-  const int top = g.headerH + 12, barH = 62;
-  char buf[72];
-  snprintf(buf, sizeof(buf), "%s   page %d/%d", wv.status[0] ? wv.status : "Tap Scan (2.4 GHz only)", s.wifiPage + 1,
-           pages);
-  textAt(c, &Rune22, buf, g.w / 2, top + barH + 20, INK, 0);
-  const int listTop = top + barH + 40, rowGap = 6;
-  const int rowH = (g.h - listTop - 10 - (per - 1) * rowGap) / per;
-  const int first = s.wifiPage * per;
-  for (int i = 0; i < per && first + i < wv.count; ++i) {
-    const wifilab::Net& net = wv.nets[first + i];
-    const int y = listTop + i * (rowH + rowGap);
-    pixelButton(c, SIDE, y, g.w - 2 * SIDE, rowH, false);
-    const int mid = y + rowH / 2;
-    const int x = SIDE + 14;
-    const int right = land(s) ? 405 : x;
-    textAt(c, &RuneBold22, net.ssid, x, mid - (land(s) ? 16 : 36), INK, -1);
-    snprintf(buf, sizeof(buf), "Signal: %s (%d dBm)   Channel: %u", signalLabel(net.rssi), net.rssi, net.channel);
-    textAt(c, &Rune22, buf, x, mid + (land(s) ? 16 : -12), INK, -1);
-    const char* security = net.open ? "Open (no Wi-Fi password)" : net.security;
-    snprintf(buf, sizeof(buf), "Security: %s", security);
-    textAt(c, &Rune22, buf, right, mid + (land(s) ? -16 : 12), INK, -1);
-    snprintf(buf, sizeof(buf), "Access point: %s", net.bssid);
-    textAt(c, &Rune22, buf, right, mid + (land(s) ? 16 : 36), INK, -1);
-    signalBars(c, g.w - SIDE - 46, mid - (land(s) ? 6 : 26), net.rssi, INK);
-  }
 }
 
 }  // namespace
@@ -930,11 +1030,9 @@ static void renderPage(GFXcanvas1& c, const State& s, const Views& views) {
   const Geo g = geo(s);
 
   if (s.page == Page::Asleep) {
-    const bool L = land(s);
-    eye(c, L ? g.w / 2 : g.w / 2, L ? 170 : 300);
-    centered(c, &RuneBold44, "ASLEEP", g.w / 2, L ? 300 : 440);
-    centered(c, &Rune22, "Press the power button to wake.", g.w / 2, L ? 345 : 490);
-    centered(c, &Rune22, "X4 Pro Controller", g.w / 2, g.h - 40);
+    // The Reader's powered-down sigil, white on black. The art is portrait, and Tools always sleeps in portrait.
+    c.fillScreen(INK);
+    art(c, skerbie::Sigil, (g.w - skerbie::Sigil.w) / 2, (g.h - skerbie::Sigil.h) / 2, PAPER);
     return;
   }
   if (pairingScreen(s)) {
@@ -942,7 +1040,16 @@ static void renderPage(GFXcanvas1& c, const State& s, const Views& views) {
     drawPairing(c, s, g);
     return;
   }
-  header(c, s, g);
+  // Labs details carry the device's or network's own name.
+  char name[34] = "";
+  if (s.page == Page::LabDevice || s.page == Page::WifiNet) {
+    const int sel = s.page == Page::LabDevice ? selectedDevice(s, lv) : selectedNet(s, views.wifi);
+    if (sel >= 0) {
+      snprintf(name, sizeof(name), "%s", s.page == Page::LabDevice ? lv.dev[sel].name : views.wifi.nets[sel].ssid);
+      fitText(c, &RuneBold44, name, land(s) ? 260 : g.w - 2 * SIDE - 60);
+    }
+  }
+  header(c, s, g, name[0] ? name : nullptr);
   Button b[MAX_BUTTONS];
   const int n = layout(s, views, b);
   switch (s.page) {
@@ -983,21 +1090,21 @@ static void renderPage(GFXcanvas1& c, const State& s, const Views& views) {
       drawKeyboard(c, s, g.kb);
       break;
     }
-    case Page::Tools: drawTools(c, b, n); break;
-    case Page::WifiLab: drawWifi(c, s, views.wifi, b, n, g); break;
     case Page::Trackpad: drawPad(c, s, g.pad, true, g); break;
     case Page::Keyboard: drawKeyboard(c, s, g.kb); break;
     case Page::Combo:
       drawPad(c, s, g.pad, false, g);
       drawKeyboard(c, s, g.kb);
       break;
+    case Page::Wireless: drawWireless(c, s, b, n, g); break;
     case Page::Devices:
-    case Page::Wireless:
     case Page::Lights:
     case Page::Layouts:
     case Page::Settings: drawSettings(c, s, b, n); break;
-    case Page::Lab: drawLab(c, s, lv, b, n, g); break;
+    case Page::Lab:
+    case Page::WifiLab: drawLabs(c, s, views, b, n, g); break;
     case Page::LabDevice: drawLabDevice(c, s, lv, b, n, g); break;
+    case Page::WifiNet: drawWifiNet(c, s, views.wifi, b, n, g); break;
     default: break;
   }
   for (int i = 1; i < n; ++i) {
@@ -1030,17 +1137,14 @@ static void renderPage(GFXcanvas1& c, const State& s, const Views& views) {
   }
 }
 
-// Which Home cell leads to the page on screen (gets the single status marker).
-static Action homeCellFor(Page p) {
-  switch (p) {
-    case Page::Trackpad: case Page::Keyboard: case Page::Combo: return Action::HomeKeyboard;
-    case Page::Layouts: return Action::HomeLayouts;
-    case Page::Macros: case Page::MacroEditor: return Action::HomeMacros;
-    case Page::Files: return Action::OpenFiles;
-    case Page::Wireless: return Action::HomeWireless;
-    case Page::Tools: case Page::Lab: case Page::LabDevice: case Page::WifiLab: return Action::OpenTools;
-    case Page::Settings: case Page::Devices: case Page::Lights: case Page::Update: return Action::HomeSettings;
-    default: return Action::None;
+static const skerbie::Art& homeArt(Action a) {
+  switch (a) {
+    case Action::HomeKeyboard: return skerbie::Keyboard;
+    case Action::HomeLayouts: return skerbie::Gamepad;
+    case Action::HomeMacros: return skerbie::Macro;
+    case Action::HomeWireless: return skerbie::Wireless;
+    case Action::HomeSettings: return skerbie::Settings;
+    default: return skerbie::SdCard;
   }
 }
 
@@ -1052,25 +1156,20 @@ static void renderHome(GFXcanvas1& c, const State& s) {
   header(c, menu, g, "TOOLS");
   Button cells[10];
   const int count = homeButtons(s, cells);
-  const Action active = homeCellFor(s.page);
   char buf[48];
-  // Shared dividers: one rule under each row, one down the middle of the grid.
-  c.drawFastVLine(g.w / 2, g.headerH, cells[7].y + cells[7].h - g.headerH, INK);
   for (int i = 0; i < count; ++i) {
     const Button& k = cells[i];
-    const bool solid = k.action == Action::Reader && s.confirming == Action::Reader;
-    if (solid) c.fillRect(k.x, k.y, k.w, k.h, INK);
-    if (i % 2 == 0 || k.action == Action::Reader) c.drawFastHLine(0, k.y + k.h - 1, g.w, INK);
-    const uint16_t ink = solid ? PAPER : INK;
-    const int cy = k.y + k.h / 2, x = k.x + SIDE;
-    if (k.action == active) c.fillRect(x, cy - 4, 8, 8, ink);  // single status marker
     const char* label = settingLabel(s, k.action, buf, sizeof(buf));
-    if (k.action == Action::HomeTransfer) {
-      textAt(c, &RuneBold22, label, x + 18, cy - 12, ink, -1);
-      textAt(c, &Rune22, "Not built yet", x + 18, cy + 14, ink, -1);
-    } else {
-      textAt(c, &RuneBold22, label, x + 18, cy, ink, -1);
+    if (k.action != Action::OpenUpdate && k.action != Action::Reader) {
+      artTile(c, k, homeArt(k.action), label);
+      continue;
     }
+    const bool solid = s.confirming == k.action;
+    const uint16_t ink = solid ? PAPER : INK;
+    const skerbie::Art& a = k.action == Action::Reader ? skerbie::Books48 : skerbie::SdCard48;
+    pixelButton(c, k, solid);
+    art(c, a, k.x + 18, k.y + (k.h - a.h) / 2, ink);
+    textAt(c, &RuneBold22, label, k.x + 18 + a.w + 18, k.y + k.h / 2, ink, -1);
   }
 }
 

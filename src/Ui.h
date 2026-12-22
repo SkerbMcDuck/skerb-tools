@@ -13,7 +13,7 @@ class GFXcanvas1;
 
 namespace ui {
 
-enum class Page : uint8_t { Trackpad, Keyboard, Combo, Macros, Settings, Layouts, Lights, Devices, Pairing, Files, MacroEditor, Tools, Lab, LabDevice, WifiLab, Asleep, Wireless, Update };
+enum class Page : uint8_t { Trackpad, Keyboard, Combo, Macros, Settings, Layouts, Lights, Devices, Pairing, Files, MacroEditor, Lab, LabDevice, WifiLab, WifiNet, Asleep, Wireless, Update };
 enum class Dropdown : uint8_t { None, Layout, Device };
 enum Orient : uint8_t { PORTRAIT = 0, LANDSCAPE = 1, LANDSCAPE_FLIPPED = 2, INVERTED = 3 };
 
@@ -22,15 +22,15 @@ enum class Action : uint8_t {
   OpenFiles, FileRow, FileUp, FilePrev, FileNext, FileDelete, FileConfirm, FileRefresh,
   CloseDropdown, HomeClose, HomeSettings, HomeDevices, HomeKeyboard, HomeLayouts,
   Header,  // tap on the header bar: Settings (or back, from Settings / Lab)
-  Pair, CancelPair, Disconnect, PairMode, Screen, Speed, ScrollDir, TapClick, Computer, Light, OpenTools, Forget, Reader, PowerOff,
+  Pair, CancelPair, Disconnect, PairMode, Screen, Speed, ScrollDir, TapClick, Computer, Light, Forget, Reader, PowerOff,
   OpenLayouts, LayoutCombo, LayoutKeyboard, LayoutTrackpad, LayoutMacros, OpenDevices, SelectDevice, ManageDevices, ForgetDevice,
   Accel,
   BluetoothToggle, WifiToggle, GhostToggle, NightToggle,
   BrightnessDown, BrightnessSlider, BrightnessUp, WarmthDown, WarmthSlider, WarmthUp, LightToggle, WarmToggle,
   OpenLab, OpenWifi, WifiScan, WifiPrev, WifiNext, MacroTab, Macro,
   MacroEdit, MacroWait, MacroUndo, MacroClear, MacroSave,
-  LabScan, LabPrev, LabNext, LabDevice, LabBack, LabConnect, LabLinesPrev, LabLinesNext,
-  HomeMacros, HomeWireless, HomeTransfer,
+  WifiNet, LabScan, LabPrev, LabNext, LabDevice, LabBack, LabConnect, LabTech, LabLinesPrev, LabLinesNext,
+  HomeMacros, HomeWireless,
   // SD card update (installs a Reader .bin into the other app slot). Keep these together: main.cpp routes the range.
   OpenUpdate, UpdateRow, UpdateBack, UpdateRefresh, UpdateInstall, UpdateConfirm,
   CheckUpdates,  // wireless update: opens the Reader's update screen, which covers both apps
@@ -58,12 +58,14 @@ struct State {
   Action confirming = Action::None;  // destructive button waiting for a 2nd tap
   // Keyboard look
   uint8_t kbLayer = 0, kbShift = 0, kbModsOnce = 0, kbModsLocked = 0;
-  // Bluetooth Lab
+  // Labs: one screen with a Bluetooth tab (Page::Lab) and a Wi-Fi tab (Page::WifiLab)
+  bool labTech = false;     // details page: showing "Technical details"
   uint8_t labPage = 0;      // device list page
   char labSelAddr[18] = {0};  // selected device's address
   uint8_t labLinePage = 0;  // services list page
-  // Wi-Fi Lab / Macro pad
   uint8_t wifiPage = 0;
+  char wifiSelBssid[18] = {0};  // selected network's access point
+  // Macro pad
   uint16_t assignments[2][12]{};
   bool managingDevices = false;
   char forgetAddress[18]{};
@@ -90,7 +92,7 @@ Geo geo(const State& s);
 struct Button {
   int16_t x, y, w, h;
   Action action;
-  uint8_t index;  // LabDevice: which device. Macro: which tile. MacroTab: which tab
+  uint8_t index;  // LabDevice: which device. WifiNet: which network. Macro: which tile. MacroTab: which tab
 };
 
 bool pairingScreen(const State& s);

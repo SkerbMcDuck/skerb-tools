@@ -25,7 +25,6 @@
 #include "Lab.h"
 #include "MacroScript.h"
 #include "Macros.h"
-#include "SleepArt.h"
 #include "WifiLab.h"
 #include "Trackpad.h"
 #include "Ui.h"
@@ -67,8 +66,6 @@ uint8_t rotationFor(uint8_t orient) { return orient == ui::INVERTED ? 1 : orient
 
 ui::FileView fileView, drawnFiles;
 ui::MacroView macroView, drawnMacros;  // macro tile labels + editor text, see publishDraft()
-GFXcanvas1* sleepCanvas = nullptr;  // Tools sleep picture, made just before sleeping
-void drawSleepPicture();
 void keepToolsAsBootApp();
 void uiTask(void*) {
   uint32_t drawnGen = 0;
@@ -87,16 +84,11 @@ void uiTask(void*) {
     uiIdle = false;
     lab::snapshot(labView);
     wifilab::snapshot(wifiView);
-    if (s.page == ui::Page::Asleep && sleepCanvas) {
-      // A picture from /sleep-tools, shown as is (never inverted by dark mode).
-      display.setInverted(false);
-      display.setFramebuffer(sleepCanvas->getBuffer());
-    } else {
-      canvas->setRotation(rotationFor(s.orient));
-      ui::render(*canvas, s, ui::Views{labView, wifiView, &drawnFiles, &drawnMacros});
-      display.setInverted(s.nightMode);
-      display.setFramebuffer(canvas->getBuffer());
-    }
+    canvas->setRotation(rotationFor(s.orient));
+    ui::render(*canvas, s, ui::Views{labView, wifiView, &drawnFiles, &drawnMacros});
+    // The sleep sigil is white on black as drawn, never flipped by dark mode.
+    display.setInverted(s.nightMode && s.page != ui::Page::Asleep);
+    display.setFramebuffer(canvas->getBuffer());
     // Page changes get a cleaner refresh; small status updates use the fast
     // one, with a periodic cleaner pass to clear e-ink ghosting.
     static uint8_t drawnOrient = 0xFF;
@@ -343,6 +335,7 @@ uint32_t lastActivity = 0;
 uint32_t homeDownSince = 0;
 bool homeDragging = false;
 ui::Page beforeLights = ui::Page::Combo;
+bool homeBeforeLights = false;  // the light panel was pulled down over the tile Home
 ui::Page lastMode = ui::Page::Combo;  // Trackpad / Keyboard / Combo, for leaving Settings & Lab
 uint32_t confirmUntil = 0;
 Trackpad::Point lastPad[Trackpad::MAX_POINTS];
@@ -383,7 +376,8 @@ void placeKeyboard(ui::Page p) {
   if (g.kb.w) keyboard.setArea(g.kb.x, g.kb.y, g.kb.w, g.kb.h);
 }
 
-void goPage(ui::Page p) {
+// Opens a page; with `home`, the tile Home sits on top of it.
+void goPage(ui::Page p, bool home = false) {
   trackpad.reset();
   keyboard.reset();
   owner = Owner::None;
@@ -397,12 +391,15 @@ void goPage(ui::Page p) {
   placeKeyboard(p);
   editUi([&](ui::State& s) {
     s.page = p;
-    s.homeMenu = false;
+    s.homeMenu = home;
+    s.labTech = false;
     s.dropdown = ui::Dropdown::None;
     s.confirming = ui::Action::None;
   });
   applyLight(p);
 }
+
+void goHome() { goPage(lastMode, true); }
 
 void syncSettingsToUi() {
   trackpad.config.speed = ui::kDpiSteps[settings.speed] / ui::kScreenPpi;
@@ -432,10 +429,9 @@ void syncSettingsToUi() {
   physicalHeld = gestureHeld = 0;
   applyHeld();
   keepToolsAsBootApp();
-  drawSleepPicture();
   if (SdMan.ready()) SdMan.shutdown();
   applyLight(ui::Page::Asleep);
-  // Draw the "Asleep" screen (it stays visible: e-ink holds it unpowered).
+  // Draw the sleep sigil (it stays visible: e-ink holds it unpowered).
   waitDrawn(editUi([](ui::State& s) { s.page = ui::Page::Asleep; }));
   vTaskSuspend(uiTaskHandle);
   display.deepSleep();
@@ -457,22 +453,6 @@ void syncSettingsToUi() {
   gpio_deep_sleep_hold_en();
   esp_deep_sleep_start();
   for (;;) {}
-}
-
-// Pick and draw the sleep picture (before the SD card is shut down). Falls back to the "Asleep" page.
-void drawSleepPicture() {
-  if (sleepCanvas) return;
-  auto* picture = new (std::nothrow) GFXcanvas1(EInkDisplay::DISPLAY_WIDTH, EInkDisplay::DISPLAY_HEIGHT);
-  if (!picture || !picture->getBuffer()) {
-    delete picture;
-    return;
-  }
-  picture->setRotation(rotationFor(ui::PORTRAIT));
-  if (sleepart::drawRandom(*picture)) {
-    sleepCanvas = picture;
-  } else {
-    delete picture;
-  }
 }
 
 // Make sure a wake from sleep (or any reset) comes back into Tools, never the Reader.
@@ -547,6 +527,40 @@ void wifiPageStep(int dir) {
     const int per = ui::wifiRowsPerPage(st), pages = wv.count ? (wv.count + per - 1) / per : 1;
     st.wifiPage = static_cast<uint8_t>((st.wifiPage + pages + dir) % pages);
   });
+}
+
+void scanBluetooth() {
+  if (settings.bluetoothOff) return;
+  lab::scan(10);
+  editUi([](ui::State& st) { st.labPage = 0; });
+}
+
+void scanWifi() {
+  if (settings.wifiOff) return;
+  wifilab::scan();
+  editUi([](ui::State& st) { st.wifiPage = 0; });
+}
+
+// Back, one step: technical details > details > the list > Wireless > Home. False if `s` is on none of those pages.
+bool labsBack(const ui::State& s) {
+  if (s.labTech && (s.page == ui::Page::LabDevice || s.page == ui::Page::WifiNet)) {
+    editUi([](ui::State& st) { st.labTech = false; });
+    return true;
+  }
+  switch (s.page) {
+    case ui::Page::LabDevice:
+      lab::disconnect();
+      goPage(ui::Page::Lab);
+      return true;
+    case ui::Page::WifiNet: goPage(ui::Page::WifiLab); return true;
+    case ui::Page::Lab:
+      lab::stopScan();
+      goPage(ui::Page::Wireless);
+      return true;
+    case ui::Page::WifiLab: goPage(ui::Page::Wireless); return true;
+    case ui::Page::Wireless: goHome(); return true;
+    default: return false;
+  }
 }
 
 void syncRadioSettings() {
@@ -656,7 +670,7 @@ void handle(ui::Action action, unsigned row) {
   } else if (action == Action::FileUp) {
     if (!selected.length()) {
       if (folder == "/") {
-        goPage(ui::Page::Settings);
+        goHome();
         return;
       }
       folder = folder.substring(0, std::max(1, folder.lastIndexOf('/')));
@@ -728,6 +742,7 @@ String paths[6], selected;
 ui::FileView next;
 char name[256];
 uint8_t buffer[4096];  // static: one flash sector per write, no heap churn
+bool openedFromHome = false;  // Back returns to where the button was tapped: Home or Settings
 
 void publish() {
   editUi([](ui::State&) { fileView = next; });
@@ -906,12 +921,14 @@ void handle(ui::Action action, unsigned row) {
   using ui::Action;
   switch (action) {
     case Action::OpenUpdate:
+      openedFromHome = readUi().homeMenu;
       list();
       goPage(ui::Page::Update);
       break;
     case Action::UpdateRefresh: list(); break;
     case Action::UpdateBack:
       if (next.detail) list();
+      else if (openedFromHome) goHome();
       else goPage(ui::Page::Settings);
       break;
     case Action::UpdateRow: pick(row); break;
@@ -954,7 +971,6 @@ void runAction(const ui::Button& b) {
     case Action::HomeKeyboard: goPage(isInputPage(lastMode) ? lastMode : ui::Page::Combo); break;
     case Action::HomeMacros: goPage(ui::Page::Macros); break;
     case Action::HomeWireless: goPage(ui::Page::Wireless); break;
-    case Action::HomeTransfer: break;  // not built yet: the cell says so
     case Action::HomeLayouts: goPage(ui::Page::Layouts); break;
     case Action::HomeDevices: goPage(ui::Page::Devices); break;
     case Action::Header:
@@ -971,9 +987,11 @@ void runAction(const ui::Button& b) {
         goPage(ui::Page::Macros);
         break;
       }
-      if (s.page == ui::Page::Lights) { goPage(beforeLights); break; }
-      goPage((s.page == ui::Page::Layouts) ? ui::Page::Settings :
-             (s.page == ui::Page::Settings || s.page == ui::Page::Devices) ? lastMode : ui::Page::Settings);
+      if (s.page == ui::Page::Lights) { goPage(beforeLights, homeBeforeLights); break; }
+      if (labsBack(s)) break;
+      // The top bar of a page opened from Home goes back Home; on the keyboard pages it opens Settings.
+      if (isModePage(s.page)) goPage(ui::Page::Settings);
+      else goHome();
       break;
     case Action::Pair:
       if (settings.bluetoothOff) break;
@@ -1032,10 +1050,12 @@ void runAction(const ui::Button& b) {
       if (settings.bluetoothOff) cancelMacro();
       if (!settings.bluetoothOff) ble::resume();
       syncRadioSettings();
+      if (s.page == ui::Page::Lab) scanBluetooth();
       break;
     case Action::WifiToggle:
       settings.wifiOff = !settings.wifiOff;
       syncRadioSettings();
+      if (s.page == ui::Page::WifiLab) scanWifi();
       break;
     case Action::GhostToggle: {
       const bool off = !(settings.bluetoothOff && settings.wifiOff);
@@ -1100,14 +1120,19 @@ void runAction(const ui::Button& b) {
       editLight(b, downX, 1);
       saveSettings();
       break;
-    case Action::OpenTools: goPage(ui::Page::Tools); break;
-    case Action::OpenLab: goPage(ui::Page::Lab); break;
-    case Action::OpenWifi: goPage(ui::Page::WifiLab); break;
-    case Action::WifiScan:
-      if (settings.wifiOff) break;
-      wifilab::scan();
-      editUi([](ui::State& st) { st.wifiPage = 0; });
+    // Labs: opening a tab starts its scan. Tapping the tab you are on does nothing.
+    case Action::OpenLab:
+      if (s.page == ui::Page::Lab) break;
+      goPage(ui::Page::Lab);
+      scanBluetooth();
       break;
+    case Action::OpenWifi:
+      if (s.page == ui::Page::WifiLab) break;
+      lab::stopScan();
+      goPage(ui::Page::WifiLab);
+      scanWifi();
+      break;
+    case Action::WifiScan: scanWifi(); break;
     case Action::WifiPrev: wifiPageStep(-1); break;
     case Action::WifiNext: wifiPageStep(+1); break;
     case Action::MacroTab: editUi([&](ui::State& st) { st.macroTab = b.index % macros::PAGES; }); break;
@@ -1170,14 +1195,9 @@ void runAction(const ui::Button& b) {
 
     // Bluetooth Lab
     case Action::LabScan: {
-      if (settings.bluetoothOff) break;
       lab::snapshot(v);
-      if (v.scanning) {
-        lab::stopScan();
-      } else {
-        lab::scan(10);
-        editUi([](ui::State& st) { st.labPage = 0; });
-      }
+      if (v.scanning) lab::stopScan();
+      else scanBluetooth();
       break;
     }
     case Action::LabPrev: labPageStep(-1); break;
@@ -1193,7 +1213,20 @@ void runAction(const ui::Button& b) {
       goPage(ui::Page::LabDevice);
       break;
     }
-    case Action::LabBack: goPage(ui::Page::Lab); break;
+    case Action::WifiNet: {
+      wifilab::snapshot(wv);
+      if (b.index >= wv.count) break;
+      editUi([&](ui::State& st) { memcpy(st.wifiSelBssid, wv.nets[b.index].bssid, sizeof(st.wifiSelBssid)); });
+      goPage(ui::Page::WifiNet);
+      break;
+    }
+    case Action::LabTech:
+      editUi([](ui::State& st) {
+        st.labTech = true;
+        st.labLinePage = 0;
+      });
+      break;
+    case Action::LabBack: labsBack(s); break;
     case Action::LabConnect: {
       if (settings.bluetoothOff) break;
       lab::snapshot(v);
@@ -1297,11 +1330,12 @@ void handleTouch(uint32_t now, const ui::State& s) {
       const int dx = lastX - downX, dy = lastY - downY;
       if (downY < g.headerH && dy > 48 && abs(dx) < dy && s.page != ui::Page::Lights) {
         beforeLights = s.page;
+        homeBeforeLights = s.homeMenu;
         goPage(ui::Page::Lights);
         return;
       }
       if (!s.homeMenu && s.page == ui::Page::Lights && dy < -48 && abs(dx) < -dy) {
-        goPage(beforeLights);
+        goPage(beforeLights, homeBeforeLights);
         return;
       }
       if (dx * dx + dy * dy <= TAP_SLOP * TAP_SLOP) {  // a tap, not a swipe
@@ -1328,7 +1362,12 @@ void handleButtons(uint32_t now, const ui::State& s) {
     case ui::Page::Combo:
       // Real clicky mouse buttons: left key = left button, right key = right
       // button, held as long as you hold the key (so you can drag).
-      if (!pairing) {
+      if (s.homeMenu) {
+        if (physicalHeld) {
+          physicalHeld = 0;
+          applyHeld();
+        }
+      } else if (!pairing) {
         physicalHeld = static_cast<uint8_t>((leftDown ? ble::BTN_LEFT : 0) | (rightDown ? ble::BTN_RIGHT : 0) |
                                             (homeDragging ? ble::BTN_LEFT : 0));
         applyHeld();
@@ -1350,8 +1389,8 @@ void handleButtons(uint32_t now, const ui::State& s) {
       if (rightTap) labPageStep(+1);
       break;
     case ui::Page::LabDevice:
-      if (leftTap) labLinesStep(-1);
-      if (rightTap) labLinesStep(+1);
+      if (s.labTech && leftTap) labLinesStep(-1);
+      if (s.labTech && rightTap) labLinesStep(+1);
       break;
     default:
       break;
@@ -1402,7 +1441,8 @@ void housekeeping(uint32_t now, const ui::State& s) {
   }
 
   // Lab screens follow the scan / connection, at most about once a second.
-  if ((s.page == ui::Page::Lab || s.page == ui::Page::LabDevice || s.page == ui::Page::WifiLab) &&
+  if ((s.page == ui::Page::Lab || s.page == ui::Page::LabDevice || s.page == ui::Page::WifiLab ||
+       s.page == ui::Page::WifiNet) &&
       now - lastLabDraw >= 1000) {
     const uint32_t lv = lab::version() * 7919u + wifilab::version();
     if (lv != lastLabVersion) {
@@ -1477,6 +1517,7 @@ void setup() {
   }
   uiLock = xSemaphoreCreateMutex();
   uiState.readerAvailable = readerPartition() != nullptr;
+  uiState.homeMenu = true;  // Tools opens on its tile Home; a page is one tap away
   xTaskCreatePinnedToCore(uiTask, "ui", 10240, nullptr, 1, &uiTaskHandle, 0);
   syncSettingsToUi();
 
