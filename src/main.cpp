@@ -483,11 +483,24 @@ void keepToolsAsBootApp() {
     Serial.println("[x4c] could not keep Tools as the boot app");
 }
 
-void openReader() {
+// Leave a one-shot note for the Reader (NVS is shared by both apps) to start on its update screen.
+// Same names in skerb-reader src/network/ToolsSlot.cpp (consumeUpdateRequest).
+void requestReaderUpdateScreen() {
+  Preferences handoff;
+  if (!handoff.begin("skerb", false)) {
+    Serial.println("[x4c] could not leave the update request");
+    return;
+  }
+  handoff.putUChar("checkUpdates", 1);
+  handoff.end();
+}
+
+void openReader(bool forUpdates = false) {
   const esp_partition_t* reader = readerPartition();
   if (!reader) return;
   if (SdMan.ready() && !SdMan.shutdown()) return;
   if (esp_ota_set_boot_partition(reader) != ESP_OK) return;
+  if (forUpdates) requestReaderUpdateScreen();
   // Switch fast: no goodbye screen. Only wait for a refresh already in progress to finish.
   for (int i = 0; i < 150 && !uiIdle; ++i) delay(10);
   vTaskSuspend(uiTaskHandle);
@@ -1147,6 +1160,12 @@ void runAction(const ui::Button& b) {
     }
     case Action::Forget: ble::forgetAll(); break;
     case Action::Reader: openReader(); break;
+    case Action::CheckUpdates:
+      // The Reader owns Wi-Fi sign-in, download checks and installing for both apps. Its "Not now" and Back return here.
+      confirmUntil = millis() + 4000;
+      waitDrawn(editUi([](ui::State& st) { st.confirming = Action::CheckUpdates; }));
+      openReader(true);
+      break;
     case Action::PowerOff: powerOff();
 
     // Bluetooth Lab

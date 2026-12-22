@@ -139,8 +139,10 @@ int layout(const State& s, const Views& views, Button* out) {
       // SD card, Wi-Fi / Bluetooth / Ghost Mode and the Labs moved to the Home grid.
       // Firmware items stay here, one tap in: SD card update and Switch to Reader.
       Action a[18] = {Action::Pair, Action::PairMode, Action::Speed, Action::Accel, Action::ScrollDir, Action::TapClick,
-                      Action::Computer, Action::Forget, Action::OpenUpdate};
-      int count = 9;
+                      Action::Computer, Action::Forget};
+      int count = 8;
+      if (s.readerAvailable) a[count++] = Action::CheckUpdates;
+      a[count++] = Action::OpenUpdate;
       if (s.readerAvailable) a[count++] = Action::Reader;
       a[count++] = Action::PowerOff;
       constexpr int gap = 7;
@@ -573,6 +575,7 @@ const char* settingLabel(const State& s, Action a, char* buf, size_t n) {
     case Action::HomeWireless: return "Wireless";
     case Action::HomeSettings: return "Settings";
     case Action::OpenUpdate: return "SD card update";
+    case Action::CheckUpdates: return confirm ? "Opening updates..." : "Check for updates (Wi-Fi)";
     case Action::UpdateBack: return "Back";
     case Action::UpdateRefresh: return "Refresh";
     case Action::UpdateInstall: return "Install Reader";

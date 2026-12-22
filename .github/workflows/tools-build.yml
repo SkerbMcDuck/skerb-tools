@@ -3,7 +3,7 @@ on:
   push:
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   tools:
     runs-on: ubuntu-latest
@@ -31,3 +31,16 @@ jobs:
           name: x4pro-tools
           path: tools.bin
           if-no-files-found: error
+      # Also a prerelease per branch, so the build can be fetched without a signed-in browser.
+      - name: Publish branch build as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch="${GITHUB_REF_NAME//\//-}"
+          tag="build-${branch}"
+          short=$(git rev-parse --short HEAD)
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" tools.bin --target "$GITHUB_SHA" --prerelease \
+            --title "Skerb Tools ${branch} (${short})" \
+            --notes "Tools build of ${branch} at ${short}. Reaches the device through the skerb-reader release."

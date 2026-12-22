@@ -33,6 +33,7 @@ enum class Action : uint8_t {
   HomeMacros, HomeWireless, HomeTransfer,
   // SD card update (installs a Reader .bin into the other app slot). Keep these together: main.cpp routes the range.
   OpenUpdate, UpdateRow, UpdateBack, UpdateRefresh, UpdateInstall, UpdateConfirm,
+  CheckUpdates,  // wireless update: opens the Reader's update screen, which covers both apps
 };
 
 struct State {
